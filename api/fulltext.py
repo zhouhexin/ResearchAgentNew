@@ -30,6 +30,8 @@ logger = logging.getLogger(__name__)
 
 
 def acquire_fulltext(task_id, paper_id, doi, openalex_id, title='', authors=None, source_url='', settings=None):
+    from agent.dialogue_budget import ACTIVE
+    budget = ACTIVE.get()
     staging = uploads.UPLOAD_ROOT / '.staging' / f'{uuid4().hex}.pdf'
     source_results = []
     attempted_urls, download_attempts = set(), []
@@ -72,6 +74,8 @@ def acquire_fulltext(task_id, paper_id, doi, openalex_id, title='', authors=None
         elif extended_location(source_url):
             providers.insert(0,('官方论文集',lambda:find_extended_pdf_urls(title,authors,doi,source_url,proceedings_get)))
         for provider, lookup in providers:
+            if budget:
+                budget.remaining()
             update_task(task_id, progress=5, stage=f'正在通过 {provider} 查找开放 PDF')
             try:
                 urls = lookup()
@@ -103,7 +107,11 @@ def acquire_fulltext(task_id, paper_id, doi, openalex_id, title='', authors=None
                     update_task(task_id, download_progress=dict(event, provider=provider),
                                 stage=f'正在下载 {provider} PDF；已接收 {received:.2f} MB')
                 try:
-                    final_url = download_open_pdf(url, staging, progress=progress, settings=settings, visited_urls=attempted_urls)
+                    transfer = settings
+                    if budget:
+                        remaining = budget.remaining()
+                        transfer = {key:min(remaining, value) for key,value in settings.items()}
+                    final_url = download_open_pdf(url, staging, progress=progress, settings=transfer, visited_urls=attempted_urls)
                     with pymupdf.open(staging) as pdf:
                         if not pdf.is_pdf or pdf.needs_pass or len(pdf) < 1:
                             raise FulltextError('INVALID_PDF', '下载的 PDF 不可读取或需要密码，请手动下载处理。')

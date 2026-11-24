@@ -6,8 +6,17 @@ import {safeUrl} from '../api/utils'
 import AsyncState from './AsyncState.vue'
 import PdfViewer from './PdfViewer.vue'
 const s=useEvidenceStore(),router=useRouter()
-const matchesCurrent=computed(()=>!s.citation||!s.evidence||s.citation.quotes.every(q=>s.evidence!.quote.includes(q)))
-const pdfUrl=computed(()=>safeUrl(s.evidence?.pdf_file_url))
+const matchesCurrent = computed(() => {
+ const {citation, evidence} = s
+ if (!citation || !evidence) return true
+ if (citation.document_id !== undefined) {
+  return citation.document_id === evidence.document_id && citation.page_number === evidence.page_number &&
+   citation.start_char === evidence.start_char && citation.end_char === evidence.end_char &&
+   citation.quotes.length === 1 && citation.quotes[0] === evidence.quote
+ }
+ return citation.quotes.every(quote => evidence.quote.includes(quote))
+})
+const pdfUrl=computed(()=>matchesCurrent.value ? safeUrl(s.evidence?.pdf_file_url) : null)
 const pdfPage=ref(1)
 watch(()=>s.evidence,record=>{
  const page=record?.page_number
@@ -34,8 +43,8 @@ function go(){const e=s.evidence;if(e){s.visible=false;router.push({path:`/paper
   </section>
   <AsyncState :loading="s.loading" :error="s.error" @retry="s.open(s.reference,s.citation)">
    <template v-if="s.evidence">
-    <p v-if="!pdfUrl&&s.evidence.source_type==='pdf'" class="note warning">原 PDF 文件暂不可读取，仍可查看下方已保存的原文证据。</p>
-    <p v-if="!matchesCurrent" class="note warning" role="alert">当前原文片段与报告引句不一致；请将上方内容作为历史快照查看，并检查原文版本。</p>
+    <p v-if="matchesCurrent&&!pdfUrl&&s.evidence.source_type==='pdf'" class="note warning">原 PDF 文件暂不可读取，仍可查看下方已保存的原文证据。</p>
+    <p v-if="!matchesCurrent" class="note warning" role="alert">{{s.citation?.document_id===undefined?'当前原文片段与报告引句不一致':'当前原文与保存的引句或位置不一致'}}，请将上方内容作为历史快照查看，并检查原文版本。</p>
     <div class="drawer-title"><code>{{s.evidence.evidence_id}}</code><el-tag :type="s.evidence.verification==='location_verified'?'success':'warning'" effect="plain">{{s.evidence.verification==='location_verified'?'当前片段位置已核验':'待后端核验'}}</el-tag></div>
     <h2 v-if="!s.citation">{{s.evidence.paper_title}}</h2>
     <div class="source-meta"><span>{{s.evidence.page_number===null?'网页 · 无页码':`PDF · 第 ${s.evidence.page_number} 页`}}</span><span>{{s.evidence.section_hint||'未识别章节'}}</span></div>

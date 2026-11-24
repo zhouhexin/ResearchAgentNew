@@ -61,11 +61,12 @@ class Case(Strict):
     requirements:list[Requirement]=Field(min_length=1,max_length=30)
     review_request:dict|None=None
     source_feedback:dict|None=None
+    dialogue_request:dict|None=None
 
     @model_serializer(mode='wrap')
     def compatible_dump(self, handler):
         value = handler(self)
-        for key in ('review_request', 'source_feedback'):
+        for key in ('review_request', 'source_feedback', 'dialogue_request'):
             if value.get(key) is None:value.pop(key, None)
         return value
 
@@ -75,6 +76,11 @@ class Case(Strict):
             if len({v.id for v in values})!=len(values):raise ValueError('案例材料或要求编号重复。')
         if self.review_request is not None:
             from evaluation.report_protocol import check_case
+            check_case(self)
+        if self.dialogue_request is not None:
+            from evaluation.dialogue_replay import check_case
+            if self.review_request is not None or self.source_feedback is not None:
+                raise ValueError('对话回放不可混用综述协议或自由反馈。')
             check_case(self)
         if self.source_feedback is not None:
             from evaluation.report_protocol import check_feedback
@@ -86,6 +92,7 @@ class Case(Strict):
         value = {k:getattr(self,k) for k in ('question','scope')}|{
             'materials':[m.model_dump() for m in self.materials]}
         if self.review_request is not None:value['review_request']=self.review_request
+        if self.dialogue_request is not None:value['dialogue_request']=self.dialogue_request
         return fingerprint(value)
 
 
@@ -212,10 +219,14 @@ def score(dataset,run,allow_holdout=False):
             source_status=('failed' if issues else 'passed' if outcome and outcome.findings else 'not_checked')
             by_requirement={j.requirement_id:j.model_dump() for j in outcome.human_judgments} if outcome else {}
             judgments=[{'requirement_id':r.id,'verdict':'not_reviewed','assessor':None,'reason':None,'context':None}|by_requirement.get(r.id,{}) for r in case.requirements]
-            rows.append({'case_id':case.id,'repetition':repetition,'group_id':case.group_id,'kind':case.kind,'topic':case.topic,'task_type':case.task_type,
+            row = {'case_id':case.id,'repetition':repetition,'group_id':case.group_id,'kind':case.kind,'topic':case.topic,'task_type':case.task_type,
                 'status':status,'error_code':outcome.error_code if outcome else 'RESULT_MISSING',
                 'source_status':source_status,'source_issues':issues,'human_judgments':judgments,
-                'usage':{k:getattr(outcome,k) if outcome else None for k in ('seconds','calls','tokens','cost')}})
+                'usage':{k:getattr(outcome,k) if outcome else None for k in ('seconds','calls','tokens','cost')}}
+            if case.dialogue_request:
+                from evaluation.dialogue_replay import score_answer
+                row['dialogue_checks'] = score_answer(case, outcome.answer if status == 'succeeded' and not issues else '')
+            rows.append(row)
     def metrics(values):
         statuses=Counter(r['status'] for r in values);sources=Counter(r['source_status'] for r in values)
         independent=Counter(j['verdict'] for r in values if r['status']=='succeeded' for j in r['human_judgments'] if j['context']=='independent')
@@ -226,7 +237,9 @@ def score(dataset,run,allow_holdout=False):
         for key in ('seconds','calls','tokens','cost'):
             known=[r['usage'][key] for r in values if r['usage'][key] is not None]
             usage[key]={'known_count':len(known),'total_count':len(values),'known_sum':sum(known) if known else None}
-        return {'task_denominator':len(values),'statuses':dict(statuses),
+        stage_checks = [passed for row in values for passed in row.get('dialogue_checks', {}).values()]
+        summary = {'dialogue_stage_checks':{'numerator':sum(stage_checks),'denominator':len(stage_checks)}} if stage_checks else {}
+        return {**summary,'task_denominator':len(values),'statuses':dict(statuses),
             'execution_success_fraction':{'numerator':statuses['succeeded'],'denominator':len(values)},
             'source_checks':dict(sources),'source_pass_fraction':{'numerator':sources['passed'],'denominator':len(values)},
             'requirement_denominator':total_requirements,'independent_human':dict(independent),

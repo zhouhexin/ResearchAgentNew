@@ -60,6 +60,16 @@ pageUnknown=false
 changed=true;await store.open(citation.ref_id,citation);await flush()
 assert.match(text(root),/历史快照/)
 assert.match(text(root),/当前原文片段与报告引句不一致/)
+assert.equal(frame(),undefined)
+changed=false
+const current=await api.evidence('E689')
+const frozen={...citation,document_id:current.document_id,start_char:current.start_char,end_char:current.end_char,
+ quotes:[current.quote],quote_kind:'source_chunk'}
+await store.open(citation.ref_id,frozen);await flush()
+assert.match(frame().props.src,/#page=6&toolbar=1$/)
+await store.open(citation.ref_id,{...frozen,page_number:4});await flush()
+assert.equal(frame(),undefined)
+assert.match(text(root),/当前原文与保存的引句或位置不一致/)
 fail=true;await store.open(citation.ref_id,citation);await flush()
 assert.match(text(root),/来源暂时不可用/)
 assert.equal(text(walk(root).find(n=>n.tag==='blockquote')),quote)

@@ -28,6 +28,9 @@ class StartCheck(BaseModel):
 
 
 def source(report_id):
+    if report_id.startswith('review_draft_'):
+        from api.review_drafts import load
+        return load(report_id)
     stored = load_review(report_id)
     if stored is None:
         raise HTTPException(404, detail='综述不存在。')
@@ -56,6 +59,9 @@ def verify(record):
 
 def error_record(exc):
     from evaluation.claim_quality import error_info
+    from api.review_drafts import PublicationBlocked
+    if isinstance(exc, PublicationBlocked):
+        return {'code':exc.code,'message':str(exc),'retryable':exc.code=='REPORT_REVIEW_INCOMPLETE'}
     error = error_info(exc)[0]
     error['code'] = getattr(exc, 'code', None) or (
         'REVIEW_VALIDATION_FAILED' if isinstance(exc, ReviewValidationError) else error['code'])
@@ -232,16 +238,18 @@ def start(report_id: str, body: StartCheck, background_tasks: BackgroundTasks):
 
 @router.get('/{report_id}/checks')
 def history(report_id: str):
-    source(report_id)
+    report = source(report_id)
+    identifiers = {report_id, report.get('draft_source_id')}
     with tasks.connection() as db:
         values = [json.loads(row[0]) for row in db.execute('SELECT payload FROM tasks')]
-    return {'items': sorted([v for v in values if v.get('type') == 'report_check' and v.get('report_id') == report_id],
+    return {'items': sorted([v for v in values if v.get('type') == 'report_check' and v.get('report_id') in identifiers],
                             key=lambda v: v['created_at'], reverse=True)}
 
 
 @router.get('/{report_id}/checks/{result_id}')
 def detail(report_id: str, result_id: str):
     result = coverage.read(result_id)
-    if result.get('kind') != 'report_check_result' or result.get('report_id') != report_id:
+    report = source(report_id)
+    if result.get('kind') != 'report_check_result' or result.get('report_id') not in {report_id, report.get('draft_source_id')}:
         raise HTTPException(404, detail='综述检查结果不存在。')
-    return {**result, 'source_unchanged': fingerprint(source(report_id)) == result['report_sha256']}
+    return {**result, 'source_unchanged': fingerprint(source(result['report_id'])) == result['report_sha256']}

@@ -20,6 +20,12 @@ from test.test_codex_model import cli
 def client(analysis_client, analysis_model, monkeypatch, tmp_path):
     monkeypatch.setattr(reviews, 'make_db', documents.make_db)
     monkeypatch.setattr(reviews, 'ERROR_DIR', tmp_path / 'review_errors')
+    from api import runtime_bindings, provenance, review_drafts, report_checks
+    monkeypatch.setattr(runtime_bindings, 'make_db', documents.make_db)
+    monkeypatch.setattr(provenance, 'make_db', documents.make_db)
+    monkeypatch.setattr(report_checks, 'CHECKPOINTS', tmp_path / 'report_checks.sqlite3')
+    analysis_client.app.include_router(review_drafts.router)
+    analysis_client.app.include_router(report_checks.router)
     analysis_client.app.include_router(reviews.router)
     for paper_id in (1, 3):
         response = analysis_client.post('/api/v1/analyses', json={'paper_id': paper_id, 'max_chunks': 6})
@@ -32,9 +38,20 @@ def client(analysis_client, analysis_model, monkeypatch, tmp_path):
 def model(monkeypatch):
     state = {'calls': 0, 'mode': 'valid', 'hook': None}
     class FakeModel:
+        def __init__(self, settings):self.settings=settings
         def with_structured_output(self, schema, **kwargs):
+            self.schema = schema
             return self
         def invoke(self, messages):
+            if self.schema.__name__ == 'ReferenceClaimReview':
+                state['review_calls'] = state.get('review_calls',0) + 1
+                if state.get('review_exception'):raise state['review_exception']
+                payload = json.loads(messages[1][1])
+                return {'item_id':payload['sample_id'], 'verdict':state.get('review_verdict','supported'),
+                    'reason':'受控独立综述审查。', 'evidence_assessments':[
+                        {'evidence_id':e['evidence_id'], 'relation':state.get('review_relation','supports'), 'reason':'受控理由。',
+                         'span_ids':[e['spans'][0]['span_id']]} for e in payload['evidence']]}
+            state['settings'] = self.settings
             state['calls'] += 1
             if state.get('exception'):
                 raise state['exception']
@@ -70,9 +87,9 @@ def model(monkeypatch):
             return draft
     @contextmanager
     def factory(**kwargs):
-        state['settings'] = kwargs
-        yield FakeModel()
+        yield FakeModel(kwargs)
     monkeypatch.setattr(reviews, 'analysis_llm', factory)
+    monkeypatch.setattr('agent.llm_runtime.analysis_llm', factory)
     return state
 
 
@@ -103,10 +120,11 @@ def test_compare_pins_versions_without_model_call(client, model):
 def test_codex_cli_review_validates_two_papers_and_exports(client, cli, monkeypatch):
     monkeypatch.delenv('LLM_API_KEY', raising=False)
     monkeypatch.delenv('LLM_MODEL', raising=False)
+    monkeypatch.setenv('CODEX_MODEL','fixed-review-model')
     task = generate(client)
     assert task['status'] == 'succeeded' and task['http_backend'] == 'codex'
     report = client.get('/api/v1/reviews/' + task['result_id']).json()
-    assert report['model_name'] == 'Codex（CLI 默认模型）'
+    assert report['model_name'] == 'fixed-review-model'
     assert {ref.split(':')[0] for point in report['draft']['comparisons'] for ref in point['evidence_refs']} == {'P1', 'P3'}
     for format in ('json', 'md', 'csv'):
         response = client.get(f'/api/v1/reviews/{task["result_id"]}/files/{format}')
@@ -210,7 +228,7 @@ def test_detailed_paragraphs_and_synthesis_persist_and_export(client, model, mon
     monkeypatch.setenv('REVIEW_MAX_OUTPUT_TOKENS', '9000')
     task = generate(client)
     assert task['status'] == 'succeeded'
-    assert model['settings']['max_output_tokens'] == 9000
+    assert model['settings']['runtime_snapshot'].max_output_tokens == 9000
     result = client.get('/api/v1/reviews/' + task['result_id']).json()
     assert result['writing_profile'] == 'detailed-v1'
     assert len(result['draft']['comparisons'][0]['paragraphs']) == 2

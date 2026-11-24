@@ -40,7 +40,7 @@ def connection():
         db.close()
 
 
-def create_task(paper_id=None, *, task_type='document_parse', stage='PDF 已上传，等待解析', deduplicate=False, dedup_key=None, metadata=None):
+def create_task(paper_id=None, *, task_type='document_parse', stage='PDF 已上传，等待解析', deduplicate=False, dedup_key=None, dedup_finished=False, metadata=None):
     task = {
         'id': uuid4().hex, 'type': task_type, 'paper_id': paper_id,
         'status': 'queued', 'progress': 0, 'stage': stage,
@@ -55,7 +55,7 @@ def create_task(paper_id=None, *, task_type='document_parse', stage='PDF 已上�
             db.execute('BEGIN IMMEDIATE')
             for row in db.execute('SELECT payload FROM tasks'):
                 existing = json.loads(row[0])
-                if existing.get('paper_id') == paper_id and existing['type'] == task_type and existing['status'] in {'queued', 'running'} and (dedup_key is None or existing.get('dedup_key') == dedup_key):
+                if existing.get('paper_id') == paper_id and existing['type'] == task_type and (dedup_finished or existing['status'] in {'queued', 'running'}) and (dedup_key is None or existing.get('dedup_key') == dedup_key):
                     return dict(existing, _reused=True)
         from api.provenance import decorate
         task = decorate(task)
@@ -111,6 +111,8 @@ def task_trace(task_id: str):
             value['elapsed_seconds'] = (datetime.fromisoformat(end) - datetime.fromisoformat(start)).total_seconds() if start and value['status'] in {'succeeded', 'failed', 'cancelled'} else None
             if value.get('result_id'):
                 artifacts.append({'task_id': value['id'], 'kind': value['type'], 'id': value['result_id'], 'relation': 'output'})
+            if value.get('draft_id'):
+                artifacts.append({'task_id':value['id'],'kind':'review_draft','id':value['draft_id'],'relation':'output'})
             if value.get('question_suggestions'):
                 artifacts.append({'task_id': value['id'], 'kind': 'question_suggestions', 'id': value['id'], 'relation': 'output'})
             artifacts.extend(dict(artifact, task_id=value['id']) for artifact in value.get('execution_artifacts', []))
@@ -132,11 +134,20 @@ def recover_interrupted_tasks():
         db.execute('BEGIN IMMEDIATE')
         for task_id, payload in db.execute('SELECT id, payload FROM tasks').fetchall():
             task = json.loads(payload)
-            if task['status'] in {'queued', 'running'}:
-                task.update(status='failed', stage='服务重启，任务已中断', updated_at=now(), error={
-                    'code': 'SERVICE_RESTARTED', 'message': '服务在处理期间重启，请重新发起该任务。', 'retryable': True,
-                })
-                db.execute('UPDATE tasks SET payload = ? WHERE id = ?', (json.dumps(task, ensure_ascii=False), task_id))
+            if task['status'] not in {'queued', 'running'} or task.get('dialogue', {}).get('status') == 'waiting':
+                continue
+            dialogue = task.get('dialogue')
+            message, retryable = '服务在处理期间重启，请重新发起该任务。', True
+            if dialogue:
+                if dialogue.get('inflight'):
+                    dialogue['status'] = 'partial' if (dialogue.get('result') or {}).get('claims') else 'failed'
+                    message, retryable = '处理期间服务重启，当前调用状态未知。已保存的阶段结果仍可查看。', False
+                else:
+                    message = '服务已重启，可以继续已保存的任务。'
+            task.update(status='failed', stage='服务重启，任务已中断', updated_at=now(), error={
+                'code': 'SERVICE_RESTARTED', 'message': message, 'retryable': retryable,
+            })
+            db.execute('UPDATE tasks SET payload = ? WHERE id = ?', (json.dumps(task, ensure_ascii=False), task_id))
 
 
 @router.get('')

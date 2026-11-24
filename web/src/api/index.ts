@@ -1,3 +1,4 @@
+import type {DialogueReply,DialogueRun} from '../types/dialogue'
 import {http} from './http'
 import type {ResearchExecution} from '../types/execution'
 import {demoRequest} from './demo'
@@ -10,6 +11,11 @@ import type {AnalysisResult,DocumentSummary,EvidenceRecord,Health,PageResult,Pap
 export const mode=()=>localStorage.getItem('rp-data-mode')||import.meta.env.VITE_DATA_MODE||'demo'
 async function request<T>(method:string,path:string,data?:unknown,params?:Record<string,unknown>):Promise<T>{const cleanedParams=cleanParams(params);if(mode()==='demo')return demoRequest<T>(method,path,data,cleanedParams);return(await http.request<T>({method,url:path,data,params:cleanedParams,...(data instanceof FormData?{timeout:120000}:path.startsWith('/venues/')?{timeout:240000}:path==='/agent/chat'?{timeout:600000}:{})})).data}
 export const api={
+ startDialogue:(message:string,request_id:string)=>request<{task_id:string}>('POST','/agent/runs',{message,request_id}),
+ dialogueRun:(id:string)=>request<DialogueRun>('GET',`/agent/runs/${encodeURIComponent(id)}`),
+ replyDialogue:(id:string,body:DialogueReply)=>request<{task_id:string}>('POST',`/agent/runs/${encodeURIComponent(id)}/reply`,body),
+ reviewDraft:(id:string)=>request<import('../types/report-check').ReviewDraftSource>('GET',`/reviews/drafts/${encodeURIComponent(id)}`),
+ resumeReviewPublication:(id:string)=>request<{task_id:string}>('POST',`/reviews/drafts/${encodeURIComponent(id)}/publish`),
  reportChecks:(id:string)=>request<{items:import('../types/report-check').ReportCheckTask[]}>('GET',`/reviews/${encodeURIComponent(id)}/checks`),
  reportCheck:(id:string,result:string)=>request<import('../types/report-check').ReportCheckResult>('GET',`/reviews/${encodeURIComponent(id)}/checks/${encodeURIComponent(result)}`),
  startReportCheck:(id:string,kind:import('../types/report-check').CheckKind,resume_request_id?:string,budget?:{max_calls:number;total_seconds:number})=>request<{task_id:string;request_id:string}>('POST',`/reviews/${encodeURIComponent(id)}/checks`,{kind,...budget,...(resume_request_id?{resume_request_id}:{})}),

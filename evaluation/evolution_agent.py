@@ -259,9 +259,13 @@ class EvolutionSession:
                 continue
             provided = payload(case, strategy)
             logical = 'executor:' + fingerprint([candidate_id, case.id])
-            begin = time()
             try:
-                if case.review_request is not None:
+                if case.dialogue_request is not None:
+                    from evaluation.dialogue_replay import request_for, materialize as materialize_dialogue
+                    system, body, schema, refs = request_for(case, strategy)
+                    answer = self.call(logical, binding, 'executor', system, body, schema)
+                    text, findings = materialize_dialogue(case, answer.model_dump(), refs)
+                elif case.review_request is not None:
                     from evaluation.report_protocol import execution_request, materialize_case
                     system, body, schema, method = execution_request(case, strategy)
                     if len(json.dumps(body, ensure_ascii=False)) > strategy.max_input_chars:
@@ -285,7 +289,10 @@ class EvolutionSession:
             if attempt and attempt['pending']:
                 outcome.calls = None
             review = {'status': 'not_requested', 'source_support': None, 'answer_completeness': None}
-            if outcome.status == 'succeeded':
+            dialogue_stage = case.dialogue_request['stage'] if case.dialogue_request else None
+            if dialogue_stage in {'dialogue', 'dialogue_verify'}:
+                review['status'] = 'not_applicable'
+            elif outcome.status == 'succeeded':
                 # 独立角色、固定通用标准，无候选指令、人工要求或gold答案。
                 finding_type = response_schema(provided).model_fields['findings'].annotation
                 review_schema = create_model('EvolutionAuxiliaryReview', __base__=AuxiliaryReview,
@@ -312,14 +319,17 @@ class EvolutionSession:
             reviews.append(review)
         run = build_run(self.dataset, binding, outcomes, 'development', 1,
                         'autonomous-probe:' + fingerprint([self.id, candidate_id]))
-        metrics = score(self.dataset, run)['metrics']
+        evaluated = score(self.dataset, run)
+        stage_checks = {row['case_id']:row['dialogue_checks'] for row in evaluated['rows'] if 'dialogue_checks' in row}
         result = {'candidate_id': candidate_id, 'binding_id': binding_id,
-            'run': run.model_dump(), 'metrics': metrics, 'auxiliary_reviews': reviews,
+            'run': run.model_dump(), 'metrics': evaluated['metrics'], 'auxiliary_reviews': reviews,
             'auxiliary_answered_and_supported': sum(r['status'] == 'succeeded'
                 and r['source_support'] == 'supported' and r['answer_completeness'] == 'answered' for r in reviews),
-            'auxiliary_denominator': len(self.dataset.cases),
-            'auxiliary_failures': sum(r['status'] != 'succeeded' for r in reviews),
+            'auxiliary_denominator': sum(r['status'] != 'not_applicable' for r in reviews),
+            'auxiliary_failures': sum(r['status'] not in {'succeeded', 'not_applicable'} for r in reviews),
             'semantic_human_gold': 'not_collected', 'production_changed': False}
+        if stage_checks:
+            result['stage_checks'] = stage_checks
         result_id = put('autonomous_probe', result)
         result = {**result, 'artifact_id': result_id}
         self.store.save_item(self.id, self.token, cache_key, result)
@@ -341,13 +351,21 @@ class EvolutionSession:
         delta = candidate['auxiliary_answered_and_supported'] - baseline['auxiliary_answered_and_supported']
         critical_errors = [o['case_id'] for o in candidate['run']['outcomes']
             if o['error_code'] in {'AUTONOMOUS_SOURCE_INVALID','SOURCE_OWNERSHIP_ERROR','FABRICATED_SOURCE','PERMISSION_DENIED'}]
+        current_checks = [value for row in candidate.get('stage_checks', {}).values() for value in row.values()]
+        original_checks = [value for row in baseline.get('stage_checks', {}).values() for value in row.values()]
+        check_delta = sum(current_checks) - sum(original_checks)
+        stage_non_regression = all(
+            not passed or candidate['stage_checks'][case_id][name]
+            for case_id, values in baseline.get('stage_checks', {}).items() for name, passed in values.items())
         return {'candidate_id': candidate_id, 'task_denominator': len(self.dataset.cases),
+            'dialogue_stage_check_delta': check_delta,
+            'dialogue_stage_check_denominator': len(original_checks),
             'execution_success_delta': n(candidate, 'execution_success_fraction') - n(baseline, 'execution_success_fraction'),
             'source_pass_delta': n(candidate, 'source_pass_fraction') - n(baseline, 'source_pass_fraction'),
             'auxiliary_supported_and_answered_delta': delta,
             'critical_deterministic_error_cases':critical_errors,
-            'recommend_for_independent_validation': bool(not critical_errors and source_safe and delta > 0
-                and candidate['auxiliary_failures'] == 0 and baseline['auxiliary_failures'] == 0),
+            'recommend_for_independent_validation': bool(not critical_errors and source_safe and stage_non_regression and delta >= 0
+                and (delta > 0 or check_delta > 0) and candidate['auxiliary_failures'] == 0 and baseline['auxiliary_failures'] == 0),
             'production_decision': 'retain_baseline',
             'limitation': '辅助模型判断仅供开发诊断；不作为人工分数或晋级依据。'}
 
@@ -368,7 +386,9 @@ class EvolutionSession:
             if action.tool == 'read_case':
                 return {'case_id': case.id, 'question': case.question, 'scope': case.scope,
                         'materials': [{'material_id':m['material_id'], 'page_number':m['page_number']} for m in view['materials']],
-                        'execution_protocol': 'review-synthesis-v1' if case.review_request else 'task-replay-pointers-v1'}
+                        'execution_protocol': ('research-dialogue-stages-v1' if case.dialogue_request else
+                                               'review-synthesis-v1' if case.review_request else 'task-replay-pointers-v1'),
+                        **({'dialogue_stage':case.dialogue_request['stage']} if case.dialogue_request else {})}
             material = next((m for m in view['materials'] if m['material_id'] == action.material_id), None)
             if material is None:
                 raise ValueError('材料不属于对应案例。')
@@ -382,6 +402,8 @@ class EvolutionSession:
             if action.case_id and action.case_id not in {c.id for c in self.dataset.cases}:
                 raise ValueError('反馈案例不属于本轮开发集合。')
             return {'candidate_id': probe['candidate_id'], 'metrics': probe['metrics'],
+                'dialogue_checks': {key:{'passed':sum(checks.values()),'total':len(checks)}
+                    for key,checks in probe.get('stage_checks', {}).items()},
                 'auxiliary_summary': {'failed_or_missing':probe['auxiliary_failures'],
                     'supported_and_answered':probe['auxiliary_answered_and_supported'],
                     'denominator':probe['auxiliary_denominator']},
@@ -396,6 +418,8 @@ class EvolutionSession:
                     'next_action':'需要详情时使用read_feedback并指定case_id；重复读取总览不会展开更多内容。'},
                 'cases': [{'case_id':o['case_id'], 'status':o['status'], 'error_code':o['error_code'],
                     'answer':o['answer'], 'findings':o['findings'], 'auxiliary_review':r,
+                    'dialogue_checks': (sum(probe['stage_checks'][o['case_id']].values())
+                                        if o['case_id'] in probe.get('stage_checks', {}) else None),
                     'recorded_source_problem':next(c.source_feedback for c in self.dataset.cases if c.id==o['case_id'])}
                     for o,r in zip(probe['run']['outcomes'], probe['auxiliary_reviews'])
                     if o['case_id']==action.case_id],
@@ -439,7 +463,10 @@ class EvolutionSession:
                         or self.spec.max_calls - budget['calls_reserved'] < 2 * len(self.dataset.cases) + 1):
                     raise ExperimentStopped('AUTONOMOUS_FINISH_BUDGET_INSUFFICIENT')
             probe = self.probe(action.candidate_id)
-            return {k:probe[k] for k in ('candidate_id','artifact_id','metrics','auxiliary_answered_and_supported','auxiliary_failures')}
+            summary = {k:probe[k] for k in ('candidate_id','artifact_id','metrics','auxiliary_answered_and_supported','auxiliary_failures')}
+            if 'stage_checks' in probe:
+                summary['dialogue_checks_passed'] = sum(sum(row.values()) for row in probe['stage_checks'].values())
+            return summary
         if action.tool == 'compare_probe':
             if not action.candidate_id or action.candidate_id == 'baseline':
                 raise ValueError('请选择完成probe的候选。')
@@ -495,6 +522,12 @@ class EvolutionSession:
                 'steps_remaining':self.spec.max_steps-len(history), 'candidate_limit':self.spec.max_candidates,
                 'candidate_probe_calls':2 * len(self.dataset.cases), 'finish_calls_reserved_required':1,
                 'guidance':'每次选择工具也消耗一次模型调用；run_probe后至少留一步和一次调用给finish。比较可由程序保存，预算紧张时直接finish。'}}
+        if any(case.dialogue_request for case in self.dataset.cases):
+            body['dialogue_protocol'] = {
+                'scope':'分别重跑需求理解、基于固定文献作答、独立核验标签；同源开发案例。',
+                'conditions_first':'回答阶段优先读取固定候选原文中的实验设置和表格，保持原片段数量和输入上限。',
+                'limits':'阅读材料本轮已经冻结，不能改变证据、评分规则或幅度上限。',
+            }
         # 保留编号/动作和最新反馈；裁剪仅影响改进者上下文，不改变待评任务或证据。
         for entry in body['history']:
             rendered = json.dumps(entry['observation'], ensure_ascii=False)

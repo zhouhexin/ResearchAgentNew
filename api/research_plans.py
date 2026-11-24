@@ -188,6 +188,10 @@ def get_plan(plan_id: str):
 
 @router.put('/{plan_id}')
 def save_plan(plan_id: str, body: PlanUpdate):
+    return save_plan_revision(plan_id, body, edited_by_user=True)
+
+
+def save_plan_revision(plan_id: str, body: PlanUpdate, *, edited_by_user: bool):
     try:
         with connection() as db:
             initialize(db)
@@ -202,7 +206,7 @@ def save_plan(plan_id: str, body: PlanUpdate):
             if result.get('interaction_id'):
                 link_revision(db, result)
             result.update(plan=plan.model_dump(mode='json'), revision=result['revision'] + 1,
-                          updated_at=now(), edited_by_user=True, capabilities=planning_capabilities())
+                          updated_at=now(), edited_by_user=edited_by_user, capabilities=planning_capabilities())
             if result.get('interaction_id'):
                 result['plan_snapshot_id'] = provenance.freeze_plan(result)
                 link_revision(db, result)

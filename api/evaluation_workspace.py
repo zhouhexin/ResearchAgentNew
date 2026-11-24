@@ -25,7 +25,7 @@ class Execution(BaseModel):
 
 class ReportHandoff(BaseModel):
     model_config=ConfigDict(extra='forbid')
-    result_ids:list[str]=Field(min_length=1,max_length=20)
+    result_ids:list[str]=Field(default_factory=list,max_length=20)
     permission:dict
     requirements:list[dict]=Field(min_length=1,max_length=30)
 

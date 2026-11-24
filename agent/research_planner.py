@@ -78,6 +78,7 @@ PLANNING_PROMPT = """
 提取主题、任务目标、具体研究问题、时间范围、筛选条件、比较维度、检索词和预期交付物。
 步骤 action 只能从服务器提供的能力中选择，步骤按执行顺序编号，依赖只能指向前面的步骤。
 按用户目的选择步骤：只找论文不必规划分析和综述；已有文献优先 select_library_papers；
+「文献库」指 ResearchPilot 的站内文献库，执行时由系统查询。无需询问用户是否连接或要求用户提供另一套文献库。
 准备跨论文报告时规划单篇分析、比较及报告，并说明复用已有有效分析。
 search_queries 给出可直接使用的中英文检索词组合；使用搜索步骤时至少一组，避免仅有宽泛主题。
 外部检索计划应安排 search_papers 后接 screen_papers，后者依赖前者；检索词优先用 arXiv 可检索的英文术语。
@@ -85,7 +86,7 @@ search_queries 给出可直接使用的中英文检索词组合；使用搜索�
 “近几年”等相对范围用 assumed，说明采用的年份区间；完全未限定时间可用 unspecified 和 null，不要冒充用户要求。
 未给出的篇数默认建议本轮3篇，并在 assumptions 中说明；明确要求的原始篇数放入 requested_paper_count 和 count_evidence。
 当前深入分析/综述每轮支持2–5篇，超出时保留原要求并说明本轮范围与待解决的限制，不能静默变更。
-用户明确要求的来源记入 requested_sources。当前支持 arXiv 及服务器能力中列出的会议/期刊检索，其他来源不得承诺已接通。
+用户明确要求的外部来源记入 requested_sources。当前支持 arXiv 及服务器能力中列出的会议/期刊检索，其他外部来源不得承诺已接通。
 单选scope.venue_slug从服务器venues的slug选取，venue_slugs为空；多选venue_slug=null，venue_slugs填写所选slug列表，最多为目录数量。Artificial Intelligence期刊slug为artificial-intelligence。requested_sources可使用openalex或服务器venue_platforms中所选场所对应的平台，不把会议缩写当作数据库。
 用户要求正式主会/正式期刊发表论文时 verified_main_only=true，否则可为false并保留待核验候选。未指定支持的会议时venue_slug=null、venue_slugs=[]、verified_main_only=false。其他会议/期刊保留为待扩展约束，不承诺已接通。
 会议检索的 search_queries 只写研究主题的英文术语，会议与年份由字段过滤，不再拼进关键词。

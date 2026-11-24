@@ -62,11 +62,13 @@ class ReplayAnswer(Strict):
 
 def contract():
     from evaluation.harness_contracts import SKILLS
-    from evaluation import report_protocol
+    from evaluation import dialogue_replay, report_protocol
     from review import synthesis
     return {'task_replay':{'prompt':PROMPT,'schema':ReplayAnswer.model_json_schema(),
             'builders':inspect.getsource(payload),'materializer':inspect.getsource(materialize),'dynamic_schema':inspect.getsource(response_schema),
             'prompt_builder':inspect.getsource(strategy_prompt),'skills':SKILLS,
+            'dialogue_replay':inspect.getsource(dialogue_replay),
+            'dialogue_contracts':inspect.getsource(dialogue_replay.dialogue),
             'report_protocol':inspect.getsource(report_protocol),'synthesis':inspect.getsource(synthesis)}}
 
 
@@ -111,10 +113,10 @@ def materialize(answer,provided):
     return answer.answer,findings
 
 
-def register(strategy,timeout=120.0):
+def register(strategy,timeout=120.0,*,protocol='task-replay-pointers-v1'):
     """仅显式新建回放配置时固定实际模型，并登记P0仓库。"""
     runtime=capture_runtime(read_timeout=timeout,retries=0,trust_env=True,max_output_tokens=strategy.max_output_tokens)
-    version=AgentVersion.capture(role='analysis',contracts=contract(),tools={'strategy':strategy.model_dump(),'mode':'frozen'},quote_protocol='task-replay-pointers-v1')
+    version=AgentVersion.capture(role='analysis',contracts=contract(),tools={'strategy':strategy.model_dump(),'mode':'frozen'},quote_protocol=protocol)
     from api import provenance
     from storage.runtime_versions import save_immutable
     provenance.transaction(lambda session:(save_immutable(session,version),save_immutable(session,runtime)))
@@ -138,6 +140,21 @@ def execute_case(case,binding,invoke=None,before_invoke=None):
     from evaluation.report_protocol import check_binding
     check_binding(case, version)
     strategy=Strategy.model_validate(json.loads(version.tools_json)['strategy'])
+    if case.dialogue_request is not None:
+        from evaluation.dialogue_replay import materialize as materialize_dialogue, request_for
+        system, body, schema, refs = request_for(case, strategy)
+        if invoke is None:
+            with analysis_llm(runtime_snapshot=runtime) as model:
+                structured=model.with_structured_output(schema,method='json_schema',strict=True,include_raw=True)
+                if before_invoke:before_invoke()
+                response=structured.invoke([('system',system),('human',json.dumps(body,ensure_ascii=False))])
+        else:
+            if before_invoke:before_invoke()
+            response=invoke(body,runtime)
+        from evaluation.evolution_agent import parse_response
+        result=materialize_dialogue(case,parse_response(response,schema).model_dump(),refs)
+        restore(binding)
+        return result
     if case.review_request is not None:
         from evaluation.report_protocol import execution_request, materialize_case
         system, provided, schema, method = execution_request(case, strategy)

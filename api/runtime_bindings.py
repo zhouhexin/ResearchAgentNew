@@ -8,6 +8,7 @@ import os
 from fastapi import HTTPException
 from sqlalchemy.exc import SQLAlchemyError
 
+from agent import dialogue_protocol
 from agent.agent_version import AgentVersion
 from agent.runtime_snapshot import RuntimeSnapshot, RuntimeUnavailable, canonical, capture_runtime, resolve_runtime
 from api.analysis_runtime import RuntimeStorageUnavailable
@@ -18,6 +19,9 @@ OPERATIONS = {'planning': 'research', 'search': 'research', 'analysis': 'analysi
               'claim_review': 'review', 'questions': 'research', 'review': 'analysis', 'coverage': 'review',
               'report_review': 'review'}
 
+DEFAULT_OPERATIONS = tuple(OPERATIONS)
+OPERATIONS.update({name:'review' if name == 'dialogue_verify' else 'research'
+                   for name in dialogue_protocol.CONTRACTS})
 
 def enabled():
     value = os.getenv('RESEARCH_RUNTIME_PINNING', 'false').strip().lower()
@@ -31,6 +35,10 @@ def contracts(operation):
     from review import questions, synthesis
     from review import report_review
     from api.analysis_runtime import contracts as analysis_contracts
+    if operation in dialogue_protocol.CONTRACTS:
+        prompt, schema = dialogue_protocol.CONTRACTS[operation]
+        return {operation: {'prompt':prompt, 'schema':schema.model_json_schema(),
+                            'message_builders':inspect.getsource(dialogue_protocol)}}
     if operation == 'analysis':
         return analysis_contracts()
     module, prompt, schema = {
@@ -54,7 +62,7 @@ def _positive(name, default):
     return value
 
 
-def capture_bundle():
+def capture_bundle(operations=None):
     from api.analyses import model_settings, batch_settings
     from tools.execution_config import capture as capture_tools
     from review.synthesis import review_output_tokens
@@ -70,14 +78,17 @@ def capture_bundle():
     settings['coverage'].update(output_tokens=_positive('COVERAGE_MAX_OUTPUT_TOKENS', 6000),
                                 max_input_chars=_positive('COVERAGE_MAX_INPUT_CHARS', 60000))
     settings['report_review'].update(retries=0, output_tokens=_positive('REPORT_REVIEW_MAX_OUTPUT_TOKENS', 2000),
-                                    max_input_chars=_positive('REPORT_REVIEW_MAX_INPUT_CHARS', 60000))
+                                    max_input_chars=_positive('REPORT_REVIEW_MAX_INPUT_CHARS', 60000),
+                                    max_calls=_positive('REPORT_REVIEW_MAX_CALLS', 100),
+                                    total_seconds=_positive('REPORT_REVIEW_TOTAL_SECONDS', 1800))
     settings['analysis'].update(retries=0, batch_size=2, batch_max_chars=max_chars,
                                 batch_retries=batch_retries, scope='full')
     tool_config = capture_tools()
     versions, runtimes = {}, {}
     # 共用一次代码/依赖清单，角色各自保存实际 Prompt/Schema 和调用预算。
     base = AgentVersion.capture(role='research', contracts=contracts('planning'), tools={}, quote_protocol='p0-v1')
-    for operation, role in OPERATIONS.items():
+    selected = {key: OPERATIONS[key] for key in (DEFAULT_OPERATIONS if operations is None else operations)}
+    for operation, role in selected.items():
         versions[operation] = base.model_copy(update={
             'role': role, 'contracts_json': canonical(contracts(operation)),
             'tools_json': canonical({'operation': operation, 'settings': settings[operation], 'search': tool_config}),
@@ -88,7 +99,7 @@ def capture_bundle():
     engine, Session = make_db(os.environ['DATABASE_URL'])
     try:
         with Session.begin() as session:
-            for operation in OPERATIONS:
+            for operation in selected:
                 save_immutable(session, versions[operation])
                 save_immutable(session, runtimes[operation])
     except SQLAlchemyError:
@@ -96,7 +107,7 @@ def capture_bundle():
     finally:
         engine.dispose()
     return {operation: {'agent_version_id': versions[operation].id, 'runtime_snapshot_id': runtimes[operation].id}
-            for operation in OPERATIONS}
+            for operation in selected}
 
 
 def bundle_for(source=None):
@@ -152,9 +163,14 @@ class Binding:
     @contextmanager
     def llm(self):
         from agent.llm_runtime import analysis_llm
+        from agent.dialogue_budget import BINDING
         self.check()
-        with analysis_llm(runtime_snapshot=self.runtime) as model:
-            yield GuardedModel(model, self.check)
+        token = BINDING.set((self.operation,self.version.id))
+        try:
+            with analysis_llm(runtime_snapshot=self.runtime) as model:
+                yield GuardedModel(model, self.check)
+        finally:
+            BINDING.reset(token)
 
 
 class GuardedModel:

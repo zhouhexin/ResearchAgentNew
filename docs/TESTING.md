@@ -1,3 +1,5 @@
+本轮发布门槛与失败草稿专项：`python -m pytest -q -p test.audit_isolation test/test_report_publication.py`；使用隔离数据库和受控模型，真实联调另行验收。
+
 # 测试说明：怎样知道程序是否正常
 
 综述独立审查、原协议回放、真实问题交给 Evolution 及计划到报告关联验收见 [本轮说明](REPORT_REVIEW_REPLAY.md)。相关隔离用例：`python -X utf8 -m pytest -q -p test.audit_isolation test/test_report_checks.py`。真实联调和人工语义复核分别验收。
@@ -260,3 +262,26 @@ P3–P5 Fake漏洞检查与复现、修复及72项专项结果见 [Fake检查记
 HarnessDev方法适配的LLM工具循环、Prompt/技能候选、共享预算和独立辅助评审见 [Prompt自主演化](AUTONOMOUS_PROMPT_EVOLUTION.md)。该入口不改人工gold，不自动发布生产版本；新源码/Prompt只用于新实验，不静默恢复旧轮。
 
 评测管理 API 仅接受本机连接及 localhost/回环 Host，浏览器 Origin 也须来自本机；非本机请求返回 EVALUATION_LOCAL_ONLY。访问限制及安全回归见 `test/test_evaluation_access.py`。它不是共享部署的身份认证方案；本机服务应绑定 127.0.0.1。
+
+## 科研对话入口
+
+打开「科研 Agent」，在对话框输入研究需求。默认先从文献库选文，再读取并核验原文。存在缺口时，任务会先补读已有材料，必要时在对话中展示拟检索的关键词、来源与年份。确认前刷新页面应恢复同一条询问；选择「用已有材料交付」后，应保留已核验结论并列出缺口。
+
+可用两篇文献库中已有全文的论文做验收。先输入「只使用 P编号 和 P编号，比较两篇论文的方法与实验条件」，检查引用打开的原文和页码。再加上「生成综述」，用两篇论文检查独立审查后的综述入口和导出。审查未通过时可打开未发布草稿，已有回答和执行记录仍可查看。「打开手动工作台」、历史计划和任务中心仍可使用。
+
+每轮最多使用 5 篇论文、补检索 1 次、消耗 100 次模型调用，执行时限 30 分钟。等待用户确认期间暂停计时。服务重启后，停在已保存边界的任务可以继续；中断时状态未知的调用保留记录供核对。任务详情关联计划版本、子任务和实际调用快照。
+
+隔离测试使用 `python -m pytest -q -p test.audit_isolation test/test_dialogue_runs.py`。前端交互测试在 `web/` 运行 `npm run test:dialogue`。真实 PostgreSQL、模型、外部检索和浏览器操作另行验收。
+
+### 对话问题交接给 Harness
+
+Jetson 实测已冻结为三项同源开发案例，覆盖需求分流、实验设置与表格的引用覆盖，以及图 4 数字的核验标签。用 `python manage_research_evolution.py dialogue-export outputs/acceptance/dialogue_jetson` 可在新的目录冻结 `dataset.json` 和 `source.json`。交接文件含原任务指纹、同版 PDF 指纹、历史输出和固化检查。应用数据库和实际生产提示词由此步骤保持原状。
+
+```sh
+python run_evolution_agent.py \
+  --dataset outputs/acceptance/dialogue_jetson/dataset.json \
+  --output-dir outputs/experiments/dialogue_jetson_001 \
+  --max-calls 24 --max-steps 10 --tokens 2400 --confirm-model-calls
+```
+
+Harness 在隔离测试库中按各阶段的生产 Prompt 和 Schema 重跑基线。控制器根据开发反馈提出候选指令或阅读策略，程序在相同材料池、片段数量和预算下比较。候选可优先读取从同版 PDF 固定的实验平台、第 6 页对照表和第 17 页逐配置表内容。引用覆盖、结构化标签和辅助语义核验分别记录。该实验测量冻结阶段的行为，线上检索和整条对话链路需要另做验收。单篇开发样本用于提出候选，生产更新须经独立验证与发布授权。

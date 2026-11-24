@@ -9,3 +9,5 @@ export interface ReportCheckResult {
   citations?:{ref_id:string;page_number:number|null;start_char:number;end_char:number;text:string}[]
  }|null}[]
 }
+
+export interface ReviewDraftSource {id:string;draft:unknown;generation_status:'validated'|'failed';generation_error:{code:string;message:string}|null;generation_task:TaskInfo}

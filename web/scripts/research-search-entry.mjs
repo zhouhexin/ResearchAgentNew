@@ -9,10 +9,12 @@ import {venueNames} from '../src/types/planning.ts'
 import {useTaskStore} from '../src/stores/tasks.ts'
 import proposal from '../../test/fixtures/research_plan.json'
 
+api.reportChecks=async()=>({items:[]})
 const cache=new Map(),clone=v=>JSON.parse(JSON.stringify(v))
 globalThis.localStorage={getItem:k=>cache.get(k)||null,setItem:(k,v)=>cache.set(k,String(v)),removeItem:k=>cache.delete(k)}
-globalThis.document={hidden:false}
-const node=(tag,text='')=>({tag,text,props:{},children:[],parent:null})
+globalThis.Document=class {};globalThis.ShadowRoot=class {}
+globalThis.document=Object.assign(new Document(),{hidden:false,activeElement:null})
+const node=(tag,text='')=>({tag,tagName:tag.toUpperCase(),text,props:{},children:[],parent:null,addEventListener(){},removeEventListener(){},getRootNode(){return globalThis.document}})
 const renderer=createRenderer({createElement:tag=>node(tag),createText:text=>node('#text',text),createComment:text=>node('#comment',text),
  setText:(n,text)=>{n.text=text},setElementText:(n,text)=>{n.text=text;n.children=[]},patchProp:(n,k,p,v)=>{n.props[k]=v},parentNode:n=>n.parent,
  nextSibling:n=>{const list=n.parent?.children||[];return list[list.indexOf(n)+1]||null},

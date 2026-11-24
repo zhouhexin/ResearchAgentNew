@@ -25,6 +25,11 @@ def model(monkeypatch):
             return self
         def invoke(self, messages):
             payload = json.loads(messages[1][1])
+            if state['schema'].__name__ == 'ReferenceClaimReview':
+                state.setdefault('review_calls',[]).append(payload)
+                return {'item_id':payload['sample_id'],'verdict':'supported','reason':'独立报告审查替身。',
+                    'evidence_assessments':[{'evidence_id':e['evidence_id'],'relation':'supports','reason':'受控原文。',
+                        'span_ids':[e['spans'][0]['span_id']]} for e in payload['evidence']]}
             state['calls'].append(payload)
             if state.get('exception'):
                 raise state['exception']
@@ -63,6 +68,7 @@ def model(monkeypatch):
     def factory(**kwargs):
         yield Model()
     monkeypatch.setattr(reviews, 'analysis_llm', factory)
+    monkeypatch.setattr('agent.llm_runtime.analysis_llm', factory)
     return state
 
 
@@ -94,6 +100,7 @@ def test_questions_are_pinned_persisted_and_selected_text_can_be_edited(client, 
     report = client.get('/api/v1/reviews/' + task['result_id']).json()
     assert report['topic'] == topic and report['analysis_ids'] == chosen['analysis_ids']
     assert model['calls'][-1]['review_focus'] == topic
+    assert model['review_calls'] and model['review_calls'][0]['section']=='comparisons'
 
 
 @pytest.mark.parametrize('mode,code', [('bad_ref', 'QUESTION_VALIDATION_FAILED'), ('one_paper', 'QUESTION_VALIDATION_FAILED'),

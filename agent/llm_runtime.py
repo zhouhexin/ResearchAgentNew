@@ -74,6 +74,13 @@ def model_request_options():
 def analysis_llm(*, read_timeout=None, retries=None, trust_env=None, http_backend=None, max_output_tokens=None,
                  runtime_snapshot=None):
     """显式快照优先；旧调用保持兼容，快照调用不再读取模型默认配置。"""
+    from agent.dialogue_budget import ACTIVE, BudgetedModel
+    if (budget := ACTIVE.get()) is not None:
+        if runtime_snapshot is None:
+            from agent.runtime_snapshot import RuntimeUnavailable
+            raise RuntimeUnavailable('对话任务的子调用缺少固定运行快照。')
+        yield BudgetedModel(budget, runtime_snapshot)
+        return
     if runtime_snapshot is not None:
         from agent.runtime_snapshot import resolve_runtime
         snapshot, api_key = resolve_runtime(runtime_snapshot)

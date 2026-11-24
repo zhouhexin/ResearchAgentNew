@@ -119,6 +119,11 @@ if schema:
                 for findings in paper['findings'].values() for finding in findings]
         value = json.dumps({'questions': [{'question': '所选论文的方法和实验有何差异？',
           'rationale': '论文分别提供了带证据的研究发现，可比较这些维度。', 'evidence_refs': refs}]})
+    elif schema['properties'].get('evidence_assessments'):
+        payload = json.loads(json.loads(prompt[prompt.index('\n')+1:])[1]['content'])
+        value = json.dumps({'item_id':payload['sample_id'],'verdict':'supported','reason':'controlled review',
+          'evidence_assessments':[{'evidence_id':e['evidence_id'],'relation':'supports','reason':'controlled source',
+          'span_ids':[e['spans'][0]['span_id']]} for e in payload['evidence']]})
     elif schema['properties'].get('research_questions'):
         payload = json.loads(prompt[prompt.index('\n')+1:])[1]['content']
         evidence = json.loads(payload)['evidence'][0]

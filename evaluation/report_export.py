@@ -10,11 +10,15 @@ def handoff(report_id, result_ids, permission, requirements):
     permission = Permission.model_validate(permission)
     if not permission.allowed:
         raise RuntimeUnavailable('未获综述材料离线优化授权。')
-    if not result_ids or len(result_ids) != len(set(result_ids)):
+    if len(result_ids) != len(set(result_ids)):
         raise ValueError('请选择不重复的实际审查或回放结果。')
     report = report_checks.source(report_id)
     issues = []
     source_fingerprints = []
+    if report.get('kind') == 'review_draft' and report.get('generation_error'):
+        issues.append({'unit':{'unit_id':'generation'}, 'status':'failed',
+                       'error':report['generation_error'], 'is_human_gold':False})
+        source_fingerprints.append({'id':report['id'], 'sha256':fingerprint(report)})
     for identifier in result_ids:
         result = report_checks.detail(report_id, identifier)
         if not result['source_unchanged']:

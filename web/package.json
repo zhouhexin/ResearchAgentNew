@@ -12,6 +12,7 @@
     "test:render": "node scripts/render-check.mjs",
     "test:data": "node scripts/data-check.mjs",
     "test:questions": "node scripts/question-picker-check.mjs",
+    "test:dialogue": "node scripts/dialogue-check.mjs",
     "test:planning": "node scripts/planning-check.mjs",
     "test:citations": "node scripts/citation-check.mjs",
     "test:claim-review": "node scripts/claim-review-check.mjs",

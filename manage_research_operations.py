@@ -2,13 +2,16 @@
 import argparse
 import json
 from pathlib import Path
-from evaluation.operations import Schedule,save_schedule,set_enabled,dispatch_once,initialize_channel,publish,rollback,choose_binding
+from evaluation.operations import Schedule,save_schedule,set_enabled,dispatch_once,initialize_channel,publish,rollback,choose_binding,schedule_status
 
 
 def main(argv=None):
     p=argparse.ArgumentParser(description=__doc__);sub=p.add_subparsers(dest='command',required=True)
     sub.add_parser('init-tables')
     a=sub.add_parser('schedule');a.add_argument('file',type=Path)
+    a=sub.add_parser('review-job');a.add_argument('file',type=Path)
+    a=sub.add_parser('schedule-status');a.add_argument('id')
+    a=sub.add_parser('review-result');a.add_argument('id')
     for name in ('enable','disable'):
         a=sub.add_parser(name);a.add_argument('id');a.add_argument('--actor',required=True)
     a=sub.add_parser('worker-once');a.add_argument('--worker-id',required=True);a.add_argument('--confirm-model-calls',action='store_true');a.add_argument('--checkpoints',type=Path,default=Path('outputs/experiments/scheduled.sqlite3'))
@@ -33,6 +36,13 @@ def main(argv=None):
         spec=Schedule.model_validate(json.loads(args.file.read_text()))
         if spec.enabled:raise ValueError('新建排程必须禁用，随后显式enable。')
         result={'id':save_schedule(spec)}
+    elif args.command=='review-job':
+        from evaluation.scheduled_reviews import ReviewJob,prepare
+        result={'job_id':prepare(ReviewJob.model_validate_json(args.file.read_text(encoding='utf-8')))}
+    elif args.command=='schedule-status':result=schedule_status(args.id)
+    elif args.command=='review-result':
+        from storage.research_experiments import get
+        result=get(args.id,'scheduled_review_result')
     elif args.command in {'enable','disable'}:set_enabled(args.id,args.command=='enable',args.actor);result={'id':args.id,'enabled':args.command=='enable'}
     elif args.command=='worker-once':
         if not args.confirm_model_calls:raise ValueError('需要明确授权模型调用。')

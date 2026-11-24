@@ -1,7 +1,8 @@
-"""P5 独立调度、显式发布、确定性灰度与回滚。仅作用于新回放任务。"""
+"""离线独立调度，以及新回放任务的显式发布、灰度与回滚。"""
 from copy import deepcopy
 import time
 from uuid import uuid4
+from typing import Literal
 from sqlalchemy import select
 from agent.runtime_snapshot import fingerprint,RuntimeUnavailable
 from api import provenance
@@ -14,6 +15,7 @@ from pydantic import Field
 class Schedule(Strict):
     id:str=Field(pattern='^[a-zA-Z0-9_-]{1,80}$')
     job_id:str
+    job_kind:Literal['task_replay_job','scheduled_review_job']='task_replay_job'
     interval_seconds:int=Field(ge=60,le=2678400)
     max_runs:int=Field(ge=1,le=10000)
     max_total_calls:int=Field(ge=1,le=100000)
@@ -23,15 +25,27 @@ class Schedule(Strict):
 
 
 def save_schedule(spec):
-    job=get(spec.job_id,'task_replay_job')
-    if job['split']=='holdout':raise RuntimeUnavailable('定时调度不读取留出任务，留出须单次独立授权。')
-    if job.get('parent_experiment_id'):raise RuntimeUnavailable('实验子任务不能通过独立排程绕过父预算。')
+    job=get(spec.job_id,spec.job_kind)
+    if spec.job_kind == 'task_replay_job':
+        if job['split']=='holdout':raise RuntimeUnavailable('定时调度不读取留出任务，留出须单次独立授权。')
+        if job.get('parent_experiment_id'):raise RuntimeUnavailable('实验子任务不能通过独立排程绕过父预算。')
+    elif spec.max_runs != len(job['targets']) or spec.max_total_calls < spec.max_runs * job['max_calls']:
+        raise RuntimeUnavailable('综述排程的轮数须等于草稿数，总调用上限须覆盖每份草稿的调用预算。')
     def save(session):
         row=session.get(EvaluationSchedule,spec.id,with_for_update=True)
         if row:raise RuntimeUnavailable('排程ID已存在；修改须新建版本并停用旧版本。')
         session.add(EvaluationSchedule(id=spec.id,payload={'spec':spec.model_dump(),'runs_reserved':0,'calls_reserved':0,'history':[]},next_at=time.time(),lease_until=0))
     provenance.transaction(save)
     return spec.id
+
+
+def schedule_status(identifier):
+    def read(session):
+        row = session.get(EvaluationSchedule, identifier)
+        if not row:
+            raise RuntimeUnavailable('排程不存在。')
+        return {**row.payload, 'next_at':row.next_at, 'lease_until':row.lease_until}
+    return provenance.transaction(read)
 
 
 def set_enabled(identifier,enabled,actor):
@@ -50,7 +64,7 @@ def claim_due(worker_id):
         for row in candidates:
             value=deepcopy(row.payload);spec=value['spec']
             if not spec['enabled'] or spec['expires_at']<=now or value['runs_reserved']>=spec['max_runs']:continue
-            job=get(spec['job_id'],'task_replay_job')
+            job=get(spec['job_id'],spec.get('job_kind','task_replay_job'))
             if value['calls_reserved']+job['max_calls']>spec['max_total_calls']:continue
             # 按单轮最大调用保守预扣；中断不退回未知用量，续排不重置预算。
             value['runs_reserved']+=1;value['calls_reserved']+=job['max_calls']
@@ -68,14 +82,18 @@ def dispatch_once(worker_id,checkpoints):
     if not claim:return {'dispatched':False}
     result=None;error=None
     try:
-        from evaluation.replay_jobs import ReplayJob,prepare,run_job
-        original=get(claim['spec']['job_id'],'task_replay_job')
-        # 新调度轮次有独立作业标识，原配置固定；历史作业仍可查询。
-        job_artifact=put('scheduled_replay_dispatch',{'schedule_id':claim['id'],'dispatch':claim['dispatch'],'job':original})
-        prepare(ReplayJob.model_validate(original))
-        # 每轮重复使用同一固定作业会只命中缓存；将轮次加入实际作业身份。
-        job_id=put('task_replay_job',original|{'dispatch_identity':job_artifact})
-        result=run_job(job_id,checkpoints)
+        if claim['spec'].get('job_kind') == 'scheduled_review_job':
+            from evaluation.scheduled_reviews import execute
+            result=execute(claim['spec']['job_id'],claim['dispatch']-1,checkpoints)
+        else:
+            from evaluation.replay_jobs import ReplayJob,prepare,run_job
+            original=get(claim['spec']['job_id'],'task_replay_job')
+            # 新调度轮次有独立作业标识，原配置固定；历史作业仍可查询。
+            job_artifact=put('scheduled_replay_dispatch',{'schedule_id':claim['id'],'dispatch':claim['dispatch'],'job':original})
+            prepare(ReplayJob.model_validate(original))
+            # 每轮重复使用同一固定作业会只命中缓存；将轮次加入实际作业身份。
+            job_id=put('task_replay_job',original|{'dispatch_identity':job_artifact})
+            result=run_job(job_id,checkpoints)
     except Exception as exc:error={'code':getattr(exc,'code','SCHEDULE_EXECUTION_FAILED'),'error_type':type(exc).__name__}
     def finish(session):
         row=session.get(EvaluationSchedule,claim['id'],with_for_update=True)

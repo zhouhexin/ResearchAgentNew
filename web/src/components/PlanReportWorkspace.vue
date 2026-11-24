@@ -58,7 +58,7 @@ onBeforeUnmount(()=>{version++;ticket++;clearTimeout(timer)})
 <template>
  <section class="plan-report">
   <h3>本轮比较与综述</h3>
-  <p class="note">固定使用第 {{execution.revision}} 版计划下本轮论文的分析版本。确认研究问题和比较维度后生成综述，完成后可直接导出。</p>
+  <p class="note">固定使用第 {{execution.revision}} 版计划下本轮论文的分析版本。确认研究问题和比较维度后生成综述，并自动独立审查；满足发布条件后可导出，其他情况保留草稿。</p>
   <p v-if="!supported" class="note">该版本计划未包含比较与综述步骤，暂不能执行报告。</p>
   <template v-else>
    <label>研究问题<textarea :value="question" :disabled="busy||active||loading" maxlength="1000" rows="3" aria-label="本轮综述研究问题" @input="question=($event.target as HTMLTextAreaElement).value"/></label>
@@ -68,6 +68,7 @@ onBeforeUnmount(()=>{version++;ticket++;clearTimeout(timer)})
   <p v-if="error" role="alert" class="error-text">{{error}}</p>
   <label v-if="records.length>1">报告记录<select :value="report?.id" aria-label="本轮报告历史" @change="choose(($event.target as HTMLSelectElement).value)"><option v-for="r in records" :key="r.id" :value="r.id">{{r.status}} · {{r.research_question}}</option></select></label>
   <TaskProgress v-if="report&&report.status!=='succeeded'" :task="report.review_task||report.task"/>
+  <ReportChecks v-if="report?.review_task?.draft_id&&!review" :report-id="report.review_task.draft_id" :draft="true"/>
   <p v-if="report?.status==='failed'" class="note">比较和单篇分析已保留；使用相同研究问题和维度再次生成，会重试本次报告。</p>
   <details v-if="matrix" open><summary>本轮比较矩阵 · 固定 {{matrix.analysis_ids.length}} 个分析版本</summary><p class="note">下表按现有分析类别展示证据；上方比较维度用于综述中的重点对照，不足以比较的项目须注明证据不足。</p><div class="matrix-scroll"><table><thead><tr><th>研究维度</th><th v-for="p in matrix.matrix" :key="p.paper_id">P{{p.paper_id}} · {{p.title}}</th></tr></thead><tbody><tr v-for="(name,key) in categories" :key="key"><th>{{name}}</th><td v-for="p in matrix.matrix" :key="p.paper_id"><div v-for="(f,i) in p.analysis[key]" :key="i"><p>{{f.statement}}</p><EvidenceCitation v-for="e in f.evidence" :key="e.evidence_id" :ref-id="`P${p.paper_id}:${e.evidence_id}`"/></div><span v-if="!p.analysis[key].length">本次证据不足</span></td></tr></tbody></table></div></details>
   <template v-if="report"><div v-for="c in report.context.reading_coverage" :key="c.paper_id"><p class="note">P{{c.paper_id}} · {{c.scope==='fast'?'快速阅读':c.scope==='full'?'全量分析':'部分阅读'}} · {{c.selected_chunks}} / {{c.total_chunks}} 个片段</p><ReadingCoverage :selection="c.reading_selection"/></div></template>

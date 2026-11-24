@@ -70,7 +70,9 @@ def workspace(database_client, monkeypatch, tmp_path):
             state['hook'](schema)
         if state['fail_schema'] == schema:
             return http.Response(503, json={'error': {'message': 'controlled failure'}})
-        if schema == 'ResearchPlan':
+        if schema in state.get('extra_schemas', {}):
+            result = state['extra_schemas'][schema](payload)
+        elif schema == 'ResearchPlan':
             result = proposal()
         elif schema == 'ScreeningBatch':
             result = {'papers': [{'candidate_id': paper['candidate_id'], 'checks': [
@@ -83,8 +85,9 @@ def workspace(database_client, monkeypatch, tmp_path):
                 {'evidence_id': evidence['evidence_id'], 'quote': evidence['text']}]}],
                       'methodologies': [], 'contributions': [], 'experiments': [], 'limitations': []}
         elif schema == 'ReferenceClaimReview':
-            result = {'item_id': payload['sample_id'], 'verdict': state.get('verdict', 'supported'), 'reason': '受控判定。',
-                      'evidence_assessments': [{'evidence_id': e['evidence_id'], 'relation': 'contradicts' if state.get('verdict') == 'contradicted' else 'supports',
+            verdict = state.get('report_verdict',state.get('verdict','supported')) if 'section' in payload else state.get('verdict','supported')
+            result = {'item_id': payload['sample_id'], 'verdict': verdict, 'reason': '受控判定。',
+                      'evidence_assessments': [{'evidence_id': e['evidence_id'], 'relation': 'contradicts' if verdict == 'contradicted' else 'supports',
                                                'reason': '原文支持。', 'span_ids': [e['spans'][0]['span_id']]}
                                               for e in payload['evidence']]}
         elif schema == 'CoverageDraft':
@@ -407,6 +410,7 @@ def test_execution_automatically_reviews_fixed_analysis_and_exports_links(worksp
     assert len(review_requests) == 2
     assert all(json.loads(request.content)['model'] == 'model-A' and request.url.host == 'a.example'
                for request, _ in review_requests)
+    state['report_verdict']='supported'  # 报告审查与已有单篇判断独立，不覆盖原矛盾标签。
     _, report = post(client, base + '/' + response['execution_id'] + '/reports', {
         'research_question': '方法怎样比较？', 'comparison_dimensions': ['方法']})
     assert report['status'] == 'succeeded', report

@@ -96,12 +96,22 @@ def run_search(task_id, run, settings):
                 fetch = lambda query, **kwargs: search_venue_page(query, venue_slugs=slugs, **kwargs, verified_main_only=run.get('verified_main_only', False))
             else:
                 fetch = search_arxiv_page
-            if binding:
+            from agent.dialogue_budget import ACTIVE
+            budget = ACTIVE.get()
+            if binding or budget:
                 original_fetch = fetch
                 def fetch(*args, **kwargs):
-                    binding.check()
+                    if binding:
+                        binding.check()
+                    if budget:
+                        budget.remaining()
+                        if not slugs:
+                            kwargs['deadline'] = budget.deadline
                     result = original_fetch(*args, **kwargs)
-                    binding.check()
+                    if budget:
+                        budget.remaining()
+                    if binding:
+                        binding.check()
                     return result
             graph = build_search_graph(llm, fetch=fetch,
                 checkpoint=lambda value: write_checkpoint(value, task_id),

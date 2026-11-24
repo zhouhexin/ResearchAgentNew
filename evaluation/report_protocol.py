@@ -49,6 +49,12 @@ def check_case(case):
 
 
 def check_binding(case, version):
+    from evaluation.dialogue_replay import PROTOCOL
+    dialogue_request = getattr(case, 'dialogue_request', None)
+    if version.quote_protocol == PROTOCOL or dialogue_request is not None:
+        if version.quote_protocol != PROTOCOL or dialogue_request is None:
+            raise RuntimeUnavailable('对话案例必须使用对应的阶段协议。')
+        return
     request = getattr(case, 'review_request', None)
     if version.quote_protocol not in {'review-synthesis-v1', 'task-replay-pointers-v1'}:
         raise RuntimeUnavailable('未知的离线执行协议。')

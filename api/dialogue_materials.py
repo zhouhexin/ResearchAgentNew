@@ -1,0 +1,156 @@
+"""Read bounded local materials and preserve source identity for dialogue runs."""
+import hashlib
+import os
+import re
+
+from sqlalchemy import exists, or_, select
+from sqlalchemy.exc import SQLAlchemyError
+
+from agent.runtime_snapshot import RuntimeUnavailable
+from api import documents
+from api.analysis_results import load_results, with_current_state
+from storage.database import make_db
+from storage.db_models import DocumentChunkRecord, PaperDocumentRecord, PaperRecord
+from storage.venue_models import PaperPublicationRecord, VenueRecord
+
+
+class LibraryQueryError(RuntimeError):
+    pass
+
+
+def terms_for(intent, plan):
+    values = [*intent['terms'], *plan.get('search_queries', [])]
+    terms = []
+    for value in values:
+        terms.extend([value.strip(), *re.split(r'[\s,，;；]+', value.strip())])
+    return list(dict.fromkeys(term[:90] for term in terms if len(term) >= 2))[:16]
+
+
+def match_terms(column, terms):
+    return or_(*(column.contains(term, autoescape=True) if column is DocumentChunkRecord.text
+                 else column.icontains(term, autoescape=True) for term in terms))
+
+
+def library(scope, terms, explicit_ids):
+    engine = None
+    try:
+        engine, Session = make_db(os.environ['DATABASE_URL'])
+        with Session() as session:
+            chunks = (exists(select(DocumentChunkRecord.id).join(PaperDocumentRecord)
+                             .where(PaperDocumentRecord.paper_id == PaperRecord.id,
+                                    match_terms(DocumentChunkRecord.text,terms)))
+                      if terms else False)
+            stmt = select(PaperRecord).where(exists(select(PaperDocumentRecord.id).where(
+                PaperDocumentRecord.paper_id == PaperRecord.id,
+                exists(select(DocumentChunkRecord.id).where(DocumentChunkRecord.document_id == PaperDocumentRecord.id)))))
+            slugs = scope.get('venue_slugs') or ([scope['venue_slug']] if scope.get('venue_slug') else [])
+            if slugs or scope.get('verified_main_only'):
+                publication = select(PaperPublicationRecord.id).join(VenueRecord).where(
+                    PaperPublicationRecord.paper_id == PaperRecord.id)
+                if slugs:
+                    publication = publication.where(VenueRecord.slug.in_(slugs))
+                if scope.get('verified_main_only'):
+                    publication = publication.where(PaperPublicationRecord.verification_status=='official_verified',
+                        PaperPublicationRecord.track.in_(['main','journal']))
+                if scope.get('start_year'):
+                    publication = publication.where(PaperPublicationRecord.publication_year >= scope['start_year'])
+                if scope.get('end_year'):
+                    publication = publication.where(PaperPublicationRecord.publication_year <= scope['end_year'])
+                stmt = stmt.where(exists(publication))
+            else:
+                if scope.get('start_year'):
+                    stmt = stmt.where(PaperRecord.year >= scope['start_year'])
+                if scope.get('end_year'):
+                    stmt = stmt.where(PaperRecord.year <= scope['end_year'])
+            if explicit_ids:
+                stmt = stmt.where(PaperRecord.id.in_(explicit_ids))
+            elif terms:
+                stmt = stmt.where(or_(match_terms(PaperRecord.title,terms),
+                    match_terms(PaperRecord.abstract,terms),chunks))
+            if terms and not explicit_ids:
+                stmt = stmt.order_by(match_terms(PaperRecord.title,terms).desc(),
+                                     match_terms(PaperRecord.abstract,terms).desc())
+            records = session.scalars(stmt.order_by(PaperRecord.id.desc()).limit(40)).all()
+            result = []
+            for paper in records:
+                versions = with_current_state(load_results(paper.id),session)
+                analysis = next((row for row in versions if row['is_current']),None)
+                selected = select(PaperDocumentRecord).where(PaperDocumentRecord.paper_id==paper.id)
+                if analysis:
+                    selected = selected.where(PaperDocumentRecord.id==analysis['document']['id'])
+                document = session.scalar(selected.order_by((PaperDocumentRecord.source_type=='pdf').desc(),
+                    PaperDocumentRecord.id.desc()).limit(1))
+                if document is not None and session.scalar(select(exists(select(DocumentChunkRecord.id).where(
+                        DocumentChunkRecord.document_id == document.id)))):
+                    result.append({'paper_id':paper.id,'title':paper.title,'year':paper.year,
+                        'abstract':(paper.abstract or '')[:850],'analysis_id':analysis['id'] if analysis else None,
+                        'document_id':document.id,'document_sha256':document.content_sha256})
+            return result
+    except SQLAlchemyError as exc:
+        raise LibraryQueryError('查询站内文献库失败，请检查后端数据库连接后重新发起研究。') from exc
+    finally:
+        if engine is not None:
+            engine.dispose()
+
+
+def evidence_for(selection, terms, exclude=()):
+    """Select full chunks with a small per-paper quota and verify them against the saved document."""
+    engine, Session = make_db(os.environ['DATABASE_URL'])
+    result = []
+    try:
+        with Session() as session:
+            for fixed in selection:
+                paper_id = fixed['paper_id']
+                paper = session.get(PaperRecord,paper_id)
+                document = session.get(PaperDocumentRecord,fixed['document_id'])
+                if (paper is None or paper.title != fixed['title'] or document is None
+                        or document.paper_id != paper_id or document.content_sha256 != fixed['document_sha256']):
+                    raise RuntimeUnavailable('本轮选定的全文已变化，请重新研究。')
+                analysis = next((row for row in load_results(paper_id)
+                                 if row['id'] == fixed['analysis_id']), None) if fixed['analysis_id'] else None
+                text_hash = hashlib.sha256(document.content.encode()).hexdigest()
+                chunks = session.scalars(select(DocumentChunkRecord).where(DocumentChunkRecord.document_id==document.id)
+                    .order_by(DocumentChunkRecord.chunk_index)).all()
+                preferred = set(analysis['evidence_index']) if analysis else set()
+                def rank(chunk):
+                    return (sum(term.casefold() in chunk.text.casefold() for term in terms),
+                            f'E{chunk.id}' in preferred, -chunk.chunk_index)
+                eligible = (chunk for chunk in chunks if f'P{paper_id}:E{chunk.id}' not in exclude and len(chunk.text)<=4500)
+                for chunk in sorted(eligible,key=rank,reverse=True)[:4]:
+                    value = documents.evidence_payload(chunk,document,paper)
+                    if value['verification'] != 'location_verified':
+                        raise RuntimeUnavailable('原文证据位置未通过核验。')
+                    value.update(evidence_id=f'P{paper_id}:E{chunk.id}', document_sha256=document.content_sha256,
+                                 document_text_sha256=text_hash)
+                    value.pop('source_url',None)
+                    result.append(value)
+    finally:
+        engine.dispose()
+    return result
+
+
+def verify_evidence(evidence):
+    if not evidence:
+        return
+    engine, Session = make_db(os.environ['DATABASE_URL'])
+    try:
+        with Session() as session:
+            text_hashes = {}
+            for item in evidence:
+                document = session.get(PaperDocumentRecord,item['document_id'])
+                chunk = session.get(DocumentChunkRecord,item['id'])
+                paper = session.get(PaperRecord,item['paper_id'])
+                if document is not None and document.id not in text_hashes:
+                    text_hashes[document.id] = hashlib.sha256(document.content.encode()).hexdigest()
+                if (paper is None or paper.title != item['paper_title'] or document is None or chunk is None
+                        or document.paper_id != item['paper_id'] or document.page_count != item['page_count']
+                        or item['evidence_id'] != f"P{item['paper_id']}:E{item['id']}"
+                        or chunk.document_id != document.id or document.content_sha256 != item['document_sha256']
+                        or text_hashes[document.id] != item['document_text_sha256']
+                        or not 0 <= chunk.start_char < chunk.end_char <= len(document.content)
+                        or chunk.text != item['text'] or chunk.page_number != item['page_number']
+                        or chunk.start_char != item['start_char'] or chunk.end_char != item['end_char']
+                        or document.content[chunk.start_char:chunk.end_char] != item['text']):
+                    raise RuntimeUnavailable('原文证据已变化，请重新研究。')
+    finally:
+        engine.dispose()

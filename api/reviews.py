@@ -234,9 +234,30 @@ def verify_linked_review_context(context):
         raise RuntimeUnavailable('报告关联的评审或执行材料已变化，请重新确认版本。') from None
 
 
+def draft_payload(task_id, snapshots, papers, topic, request, research_context=None):
+    public_papers = [replace(p, source_url=safe_source(p.source_url), evidence_index={
+        key:dict(value, source_url=safe_source(value['source_url'])) for key,value in p.evidence_index.items()}) for p in papers]
+    task = tasks.get_task(task_id)
+    value = {'paper_ids':[p.paper_id for p in papers], 'analysis_ids':[s['id'] for s in snapshots],
+        'topic':topic, 'model_name':task['model_name'], 'writing_profile':WRITING_PROFILE, 'draft':None,
+        'matrix':matrix_payload(snapshots,papers), 'evidence_index':{
+            f'P{p.paper_id}:{key}':v for p in public_papers for key,v in p.evidence_index.items()},
+        'citation_index':{}, 'synthesis_request':request, 'source_task_id':task_id,
+        'agent_version_id':task.get('agent_version_id'), 'runtime_snapshot_id':task.get('runtime_snapshot_id'),
+        **provenance.fields(task), 'runtime_bindings':task['runtime_bindings']}
+    if task.get('input_snapshots'):
+        from copy import deepcopy
+        value['input_snapshots'] = deepcopy(task['input_snapshots'])
+    if research_context:value['research_context']=research_context
+    if task.get('source_question_task_id'):
+        value.update(source_question_task_id=task['source_question_task_id'], question_edited=task.get('question_edited'))
+    return value
+
+
 @runtime_bindings.task_worker
 def run_review(task_id, snapshots, papers, topic, settings, research_context=None):
     engine = None
+    payload = None
     try:
         update_task(task_id, status='running', progress=10, stage='正在核对固定的分析版本和原文证据')
         engine, Session = make_db(os.environ['DATABASE_URL'])
@@ -259,36 +280,24 @@ def run_review(task_id, snapshots, papers, topic, settings, research_context=Non
             request = prepare_review_request(papers, method=settings['method'], topic=focus)
             # 调用前持久化，失败草稿也有可回放的实际输入。
             update_task(task_id, synthesis_request=request)
+            payload = draft_payload(task_id, snapshots, papers, topic, request, research_context)
             draft, _ = invoke_review_request(llm, request)
         update_task(task_id, progress=85, stage='正在核验跨论文引用和原文版本')
-        public_papers = [replace(paper, source_url=safe_source(paper.source_url), evidence_index={key: dict(value, source_url=safe_source(value['source_url'])) for key, value in paper.evidence_index.items()}) for paper in papers]
-        payload = {'paper_ids': [p.paper_id for p in papers], 'analysis_ids': [s['id'] for s in snapshots],
-                   'topic': topic, 'model_name': binding.runtime.model if binding else model_name(), 'writing_profile': WRITING_PROFILE, 'draft': draft.model_dump(mode='json'),
-                   'matrix': matrix_payload(snapshots, papers),
-                   'evidence_index': {f'P{p.paper_id}:{key}': value for p in public_papers for key, value in p.evidence_index.items()},
-                   'citation_index': build_citation_index(draft, public_papers)}
-        payload['synthesis_request'] = request
-        if research_context:
-            payload['research_context']=research_context
-        payload.update(provenance.fields(tasks.get_task(task_id)))
-        payload['source_task_id'] = task_id
-        source_task = tasks.get_task(task_id)
-        if source_task.get('source_question_task_id'):
-            payload['source_question_task_id'] = source_task['source_question_task_id']
-            payload['question_edited'] = source_task.get('question_edited')
+        payload['draft'] = draft.model_dump(mode='json')
+        payload['citation_index'] = build_citation_index(draft, snapshot_papers(payload))
         if binding:
             binding.check()
             payload.update(binding.metadata)
         verify_linked_review_context(research_context)
-        markdown = render_saved_review(payload)
-        with Session.begin() as session:
-            # 按固定顺序锁定全文，核验通过后再原子发布报告与下载内容。
-            session.scalars(select(PaperDocumentRecord).where(PaperDocumentRecord.id.in_([p.document_id for p in papers])).order_by(PaperDocumentRecord.id).with_for_update()).all()
-            verify_inputs(session, snapshots, papers)
-            complete_review(task_id, payload, markdown, csv)
+        from api import review_drafts
+        saved = review_drafts.save(task_id, payload)
+        review_drafts.publish(task_id, saved['id'])
     except Exception as exc:
+        from api.review_drafts import PublicationBlocked
         diagnostic = None
-        if isinstance(exc, RuntimeUnavailable):
+        if isinstance(exc, PublicationBlocked):
+            code, message = exc.code, str(exc)
+        elif isinstance(exc, RuntimeUnavailable):
             code, message = exc.code, str(exc)
         elif isinstance(exc, CodexExecutionError):
             code, message, diagnostic = exc.code, str(exc), exc.diagnostic
@@ -325,7 +334,15 @@ def run_review(task_id, snapshots, papers, topic, settings, research_context=Non
                 logger.warning('无法保存综述诊断：task=%s', task_id)
         logger.warning('多篇综述失败：task=%s error_type=%s code=%s diagnostic=%s', task_id, type(exc).__name__, code, diagnostic)
         try:
-            update_task(task_id, status='failed', stage='综述生成失败', error={'code': code, 'message': message, 'retryable': False if isinstance(exc, RuntimeUnavailable) else exc.retryable if isinstance(exc, CodexExecutionError) else True, **({'diagnostic': diagnostic} if diagnostic else {})})
+            if payload is not None and not tasks.get_task(task_id).get('draft_id'):
+                from api import review_drafts
+                payload['draft'] = getattr(exc, 'diagnostics', {}).get('candidate_draft', payload.get('draft'))
+                try:
+                    review_drafts.save(task_id, payload, error={'code':code,'message':message,'diagnostic':diagnostic})
+                except (RuntimeUnavailable, SQLAlchemyError, sqlite3.Error, OSError, ValueError):
+                    diagnostic = {'reason':'draft_storage_unavailable','original_error_code':code}
+                    code, message = 'REVIEW_DRAFT_STORAGE_ERROR', '无法保存未发布草稿，未发布报告；原请求已记录，请恢复存储后重新发起。'
+            update_task(task_id, status='failed', stage='综述生成失败', error={'code': code, 'message': message, 'retryable': True if code == 'REVIEW_DRAFT_STORAGE_ERROR' else (code == 'REPORT_REVIEW_INCOMPLETE') if isinstance(exc, PublicationBlocked) else False if isinstance(exc, RuntimeUnavailable) else exc.retryable if isinstance(exc, CodexExecutionError) else True, **({'diagnostic': diagnostic} if diagnostic else {})})
         except (sqlite3.Error, OSError):
             logger.error('无法保存综述失败状态：task=%s', task_id)
     finally:
@@ -350,7 +367,11 @@ def start_review(body: ReviewRequest, background_tasks: BackgroundTasks):
 def create_review(body,background_tasks,research_context=None):
     snapshots, papers = prepare_selection(body)
     try:
-        bundle = runtime_bindings.bundle_for()
+        bundle = runtime_bindings.bundle_for() or runtime_bindings.capture_bundle(('review','report_review'))
+        audit_binding = runtime_bindings.restore(bundle, 'report_review')
+        from api.report_checks import StartCheck
+        publication_budget = StartCheck(kind='independent_review', max_calls=audit_binding.settings['max_calls'],
+                                       total_seconds=audit_binding.settings['total_seconds'])
         binding = runtime_bindings.restore(bundle, 'review') if bundle else None
         settings = dict(binding.settings) if binding else model_settings()
         if not binding:
@@ -362,6 +383,7 @@ def create_review(body,background_tasks,research_context=None):
         task = create_task(task_type='review_generation', stage='等待生成比较矩阵与综述', deduplicate=True, dedup_key=key,
                            metadata={'paper_ids': body.paper_ids, 'analysis_ids': [s['id'] for s in snapshots], 'topic': body.topic,
                                      'research_questions': [body.topic],
+                                     'publication_budget':publication_budget.model_dump(include={'max_calls','total_seconds'}),
                                      **({'source_question_task_id': body.source_question_task_id,
                                          'question_edited': body.topic not in [q['question'] for q in
                                             (tasks.CURRENT_TASK.get() or {}).get('question_suggestions', [])]}
@@ -408,6 +430,11 @@ def render_saved_review(payload):
             if payload.get(key):
                 markdown += f'- {label}：{payload[key]}\n'
         markdown += '- 确认的研究问题：' + payload['topic'] + '\n'
+    if payload.get('publication_gate'):
+        gate = payload['publication_gate']
+        markdown += ('\n## 发布前独立审查\n\n- 审查记录：' + gate['result_id']
+                     + '\n- 本报告满足程序发布条件；机器审查不等于人工核实，科研语义仍须复核。\n')
+
     return markdown
 
 

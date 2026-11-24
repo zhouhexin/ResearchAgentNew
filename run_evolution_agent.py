@@ -91,7 +91,11 @@ def run(args, output):
             identifier = existing['job_id']
             prepare(AutonomousSpec.model_validate(get(identifier, 'autonomous_evolution_job')))
         else:
-            binding = register(strategy, args.timeout)
+            from evaluation.dialogue_replay import PROTOCOL
+            stages = [case.dialogue_request is not None for case in dataset.cases]
+            if any(stages) and not all(stages):
+                raise RuntimeUnavailable('同一演化轮次须使用同一对话阶段协议。')
+            binding = register(strategy, args.timeout, protocol=PROTOCOL) if all(stages) else register(strategy, args.timeout)
             parent = put('task_replay_binding', binding)
             controller, reviewer = register_role(binding, 'controller'), register_role(binding, 'reviewer')
             dataset_id = put('task_dataset', dataset.model_dump())

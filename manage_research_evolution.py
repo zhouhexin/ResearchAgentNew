@@ -14,6 +14,7 @@ def main(argv=None):
     a=sub.add_parser('prepare-experiment');a.add_argument('file',type=Path)
     a=sub.add_parser('compare');a.add_argument('experiment_id');a.add_argument('baseline_result');a.add_argument('candidate_result')
     a=sub.add_parser('execute');a.add_argument('experiment_id');a.add_argument('--checkpoints',type=Path,default=Path('outputs/experiments/evolution.sqlite3'));a.add_argument('--confirm-model-calls',action='store_true')
+    a=sub.add_parser('dialogue-export');a.add_argument('output_dir',type=Path)
     a=sub.add_parser('report-experiment');a.add_argument('handoff_id')
     a.add_argument('--checkpoints',type=Path,default=Path('outputs/experiments/report_evolution.sqlite3'))
     a.add_argument('--max-calls',type=int,default=24);a.add_argument('--max-steps',type=int,default=8)
@@ -21,6 +22,10 @@ def main(argv=None):
     args=p.parse_args(argv)
     from dotenv import load_dotenv
     load_dotenv(Path(__file__).resolve().parent/'.env')
+    if args.command=='dialogue-export':
+        from evaluation.dialogue_export import export
+        print(json.dumps(export(args.output_dir),ensure_ascii=False))
+        return 0
     if args.command=='report-experiment':
         from evaluation import evolution_agent
         from api import report_checks
