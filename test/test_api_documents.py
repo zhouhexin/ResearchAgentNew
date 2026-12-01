@@ -5,7 +5,7 @@ from hashlib import sha256
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy import JSON, MetaData, create_engine
+from sqlalchemy import JSON, MetaData, create_engine, select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -178,14 +178,23 @@ def test_evidence_database_failure_is_safe_503(client, monkeypatch, path):
 @pytest.fixture
 def saved_pdf(client, tmp_path):
     import fitz
+    from tools.document_parser import parse_pdf
+
     path = tmp_path / '测试论文.pdf'
     with fitz.open() as pdf:
-        pdf.new_page()
-        pdf.new_page()
+        pdf.new_page().insert_text((72, 72), 'First page of original evidence')
+        pdf.new_page().insert_text((72, 72), 'Second page of original evidence')
         pdf.save(path)
+    parsed = parse_pdf(path)
     _, Session = documents.make_db('sqlite://')
     with Session.begin() as session:
-        session.get(PaperDocumentRecord, 10).source_url = path.as_uri()
+        stored = session.get(PaperDocumentRecord, 10)
+        stored.source_url, stored.parser = path.as_uri(), parsed.parser
+        stored.content, stored.content_sha256 = parsed.text, parsed.content_sha256
+        chunks = session.scalars(select(DocumentChunkRecord).where(DocumentChunkRecord.document_id == 10)
+                                .order_by(DocumentChunkRecord.chunk_index))
+        for row, parsed_chunk in zip(chunks, parsed.chunks, strict=True):
+            row.text, row.start_char, row.end_char = parsed_chunk.text, parsed_chunk.start_char, parsed_chunk.end_char
     return path
 
 
@@ -196,7 +205,8 @@ def test_pdf_preview_and_byte_range(client, saved_pdf):
     assert response.headers['content-disposition'].startswith('inline;')
     assert response.content == saved_pdf.read_bytes()
     assert '/private/' not in response.headers['content-disposition']
-    partial = client.get('/api/v1/documents/10/file', headers={'Range': 'bytes=0-4'})
+    partial = client.get('/api/v1/documents/10/file', headers={
+        'Range':'bytes=0-4', 'If-Range':response.headers['etag']})
     assert partial.status_code == 206
     assert partial.content == b'%PDF-'
     records = client.get('/api/v1/papers/1/documents').json()
@@ -238,6 +248,18 @@ def test_missing_or_deleted_pdf(client, saved_pdf):
 def test_invalid_pdf_not_served(client, saved_pdf):
     saved_pdf.write_text('not a PDF')
     assert client.get('/api/v1/documents/10/file').status_code == 404
+
+
+def test_legacy_pdf_changed_text_keeps_quote_without_preview(client, saved_pdf):
+    import fitz
+    chunk = client.get('/api/v1/documents/10/chunks').json()['items'][0]
+    with fitz.open() as replacement:
+        replacement.new_page().insert_text((72, 72), 'Different paper')
+        replacement.new_page().insert_text((72, 72), 'Same page count')
+        saved_pdf.write_bytes(replacement.tobytes())
+    assert client.get(chunk['pdf_file_url']).json()['detail']['code'] == 'PDF_SOURCE_CHANGED'
+    updated = client.get('/api/v1/evidence/' + chunk['evidence_id']).json()
+    assert updated['pdf_file_url'] is None and updated['quote'] == chunk['quote']
 
 
 def test_file_database_failure_is_safe_503(client, monkeypatch):

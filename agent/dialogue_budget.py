@@ -7,6 +7,7 @@ from storage.research_experiments import ExperimentStopped
 
 ACTIVE = ContextVar('dialogue_budget', default=None)
 BINDING = ContextVar('dialogue_binding', default=(None,None))
+MEMORY_REFERENCES = ContextVar('dialogue_memory_references', default=None)
 
 
 class BudgetedModel:
@@ -36,6 +37,9 @@ class BudgetedModel:
         entry = {'task_id':current.get('id'), 'runtime_snapshot_id':runtime.id,
                  'operation':operation, 'agent_version_id':version_id or current.get('agent_version_id'),
                  'started_at':time(), 'status':'pending'}
+        references = MEMORY_REFERENCES.get()
+        if references:
+            entry.update(references)
         index = self.budget.reserve(entry)
         try:
             # Only the physical invocation uses this instance's timeout and zero SDK retries.

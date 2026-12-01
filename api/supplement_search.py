@@ -3,6 +3,7 @@ from copy import deepcopy
 import json
 import time
 
+from api.lab_dispatch import submit as dispatch_task
 from fastapi import APIRouter, BackgroundTasks, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -73,7 +74,7 @@ def enqueue(record, background):
         'runtime_bindings':record['runtime_bindings'],'supplement_request_id':record['id'],
         'coverage_result_id':record['coverage_result_id'],'supplement_question_id':record['question_id'],
         'supplement_suggestion_index':record['suggestion_index'], 'research_questions':[record['question']], 'resumed_from_task_id':prior['id'] if prior else None})
-    if not task.get('_reused'): background.add_task(worker,task['id'])
+    if not task.get('_reused'): dispatch_task(background, worker,task['id'])
     return {'task_id':task['id'],'request_id':record['id'],'reused':bool(task.get('_reused'))}
 
 

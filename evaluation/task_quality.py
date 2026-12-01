@@ -32,6 +32,14 @@ class Material(Strict):
     text:str=Field(min_length=1)
     text_sha256:str=Field(pattern='^[a-f0-9]{64}$')
     page_number:int|None=Field(default=None,ge=1)
+    paper_title:str|None=None
+
+    @model_serializer(mode='wrap')
+    def compatible_dump(self, handler):
+        value = handler(self)
+        if value['paper_title'] is None:
+            value.pop('paper_title')
+        return value
 
     @model_validator(mode='after')
     def valid(self):
@@ -44,6 +52,15 @@ class Requirement(Strict):
     description:str=Field(min_length=1,max_length=2000)
     author:str=Field(min_length=1)
     rationale:str=Field(min_length=1)
+
+
+class LabOrigin(Strict):
+    contribution_id: str = Field(pattern=r'^contribution_[a-f0-9]{32}$')
+    content_sha256: str = Field(pattern=r'^[a-f0-9]{64}$')
+    topic_group: str = Field(min_length=1, max_length=100)
+    partition: Literal['development','regression','holdout','monitoring']
+    difficulty: Literal['easy', 'medium', 'hard']
+    semantic_requirements: list[str] = Field(min_length=1, max_length=30)
 
 
 class Case(Strict):
@@ -62,11 +79,12 @@ class Case(Strict):
     review_request:dict|None=None
     source_feedback:dict|None=None
     dialogue_request:dict|None=None
+    lab_origin:LabOrigin|None=None
 
     @model_serializer(mode='wrap')
     def compatible_dump(self, handler):
         value = handler(self)
-        for key in ('review_request', 'source_feedback', 'dialogue_request'):
+        for key in ('review_request', 'source_feedback', 'dialogue_request', 'lab_origin'):
             if value.get(key) is None:value.pop(key, None)
         return value
 

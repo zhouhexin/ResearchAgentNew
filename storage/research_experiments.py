@@ -2,10 +2,38 @@
 import json
 import time
 from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 import sqlite3
 from uuid import uuid4
 from agent.runtime_snapshot import fingerprint, RuntimeUnavailable
+
+LAB_OFFLINE = ContextVar('lab_offline_evaluation', default=False)
+
+
+@contextmanager
+def offline_namespace():
+    token = LAB_OFFLINE.set(True)
+    try:
+        yield
+    finally:
+        LAB_OFFLINE.reset(token)
+
+
+def lab_artifact_key(identifier):
+    return 'lab_eval_' + identifier
+
+
+def lab_artifact(session, identifier, kind=None):
+    from storage.coverage_reports import CoverageArtifact
+    row = session.get(CoverageArtifact, lab_artifact_key(identifier))
+    if not row:
+        raise RuntimeUnavailable('实验室离线产物不存在。')
+    envelope = row.payload
+    value = envelope['content']
+    if envelope['content_sha256'] != fingerprint(value):
+        raise RuntimeUnavailable('实验室离线产物指纹不符。')
+    return unpack(value, identifier, kind)
 
 
 class ExperimentStopped(RuntimeUnavailable):
@@ -17,13 +45,27 @@ class ExperimentStopped(RuntimeUnavailable):
 def put(kind,content):
     from api import coverage
     identifier='experiment_'+fingerprint([kind,content])[:48]
-    coverage.store({'id':identifier,'kind':'research_experiment','artifact_kind':kind,'content':content})
+    value = {'id':identifier,'kind':'research_experiment','artifact_kind':kind,'content':content}
+    if LAB_OFFLINE.get():
+        from api import provenance
+        from storage.coverage_reports import CoverageArtifact
+        from storage.research_provenance import save_once
+        provenance.transaction(lambda db: save_once(db, CoverageArtifact, lab_artifact_key(identifier),
+            {'content':value,'content_sha256':fingerprint(value)}))
+    else:
+        coverage.store(value)
     return identifier
 
 
 def get(identifier,kind=None):
+    if LAB_OFFLINE.get():
+        from api import provenance
+        return provenance.transaction(lambda session: lab_artifact(session, identifier, kind))
     from api import coverage
-    value=coverage.read(identifier)
+    return unpack(coverage.read(identifier), identifier, kind)
+
+
+def unpack(value, identifier, kind):
     if value.get('kind')!='research_experiment' or kind and value['artifact_kind']!=kind:raise RuntimeUnavailable('实验产物类型不匹配。')
     if value['id']!='experiment_'+fingerprint([value['artifact_kind'],value['content']])[:48]:raise RuntimeUnavailable('实验产物指纹不匹配。')
     return value['content']
@@ -33,13 +75,15 @@ class Checkpoints:
     def __init__(self,path):self.path=Path(path)
     @contextmanager
     def db(self):
-        self.path.parent.mkdir(parents=True,exist_ok=True)
-        db=sqlite3.connect(self.path,timeout=10)
-        try:
-            db.execute('CREATE TABLE IF NOT EXISTS experiment_jobs(id TEXT PRIMARY KEY,payload TEXT NOT NULL,lease TEXT,lease_until REAL NOT NULL DEFAULT 0)')
-            db.execute('CREATE TABLE IF NOT EXISTS experiment_items(job_id TEXT,key TEXT,payload TEXT,PRIMARY KEY(job_id,key))')
-            with db:yield db
-        finally:db.close()
+        from api.lab_dispatch import fence
+        with fence():
+            self.path.parent.mkdir(parents=True,exist_ok=True)
+            db=sqlite3.connect(self.path,timeout=10)
+            try:
+                db.execute('CREATE TABLE IF NOT EXISTS experiment_jobs(id TEXT PRIMARY KEY,payload TEXT NOT NULL,lease TEXT,lease_until REAL NOT NULL DEFAULT 0)')
+                db.execute('CREATE TABLE IF NOT EXISTS experiment_items(job_id TEXT,key TEXT,payload TEXT,PRIMARY KEY(job_id,key))')
+                with db:yield db
+            finally:db.close()
 
     def create(self,key,config):
         with self.db() as db:

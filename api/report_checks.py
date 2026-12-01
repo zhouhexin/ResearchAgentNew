@@ -4,6 +4,7 @@ import json
 from typing import Literal
 from uuid import uuid4
 
+from api.lab_dispatch import submit as dispatch_task
 from fastapi import APIRouter, BackgroundTasks, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -127,7 +128,8 @@ def publish_result(task, record, store, units, results, binding, stop_error=None
 @runtime_bindings.task_worker
 def worker(task_id):
     task = tasks.get_task(task_id)
-    store = Checkpoints(CHECKPOINTS)
+    from storage.lab import private_path
+    store = Checkpoints(private_path(CHECKPOINTS))
     token = None
     record, binding, units, results = None, None, [], []
     try:
@@ -230,7 +232,7 @@ def start(report_id: str, body: StartCheck, background_tasks: BackgroundTasks):
                 metadata={'report_check_request_id': record['id'], 'report_id': report_id, 'check_kind': body.kind,
                           **runtime_bindings.metadata(record['runtime_bindings'], operation)})
         if not task.get('_reused'):
-            background_tasks.add_task(worker, task['id'])
+            dispatch_task(background_tasks, worker, task['id'])
         return {'task_id': task['id'], 'request_id': record['id'], 'reused': bool(task.get('_reused'))}
     except RuntimeUnavailable as exc:
         raise runtime_bindings.unavailable(exc) from None

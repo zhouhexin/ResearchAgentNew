@@ -147,6 +147,8 @@ pathlib.Path(args[args.index('-o')+1]).write_text(value)
 if mode == 'recovered':
     print(json.dumps({'type': 'error', 'message': 'temporary connection reset'}))
     print(json.dumps({'type': 'turn.completed'}))
+if mode == 'usage':
+    print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 20, 'cached_input_tokens': 4, 'output_tokens': 3}}))
 print('stdout is progress noise, not the final response')
 ''')
     binary.chmod(0o700)
@@ -189,6 +191,13 @@ def test_plain_response_reads_final_file_and_does_not_require_api_config(cli, mo
     assert model_http_backend() == 'codex' and model_endpoint() == 'codex://chatgpt'
     with pytest.raises(ValueError, match='Codex 模式'):
         model_http_backend('requests')
+
+
+def test_cli_retains_reported_tokens_without_assuming_total(cli, monkeypatch):
+    monkeypatch.setenv('FAKE_CODEX_MODE', 'usage')
+    with analysis_llm(read_timeout=10, retries=0, trust_env=True) as model:
+        response = model.invoke('只回复 OK')
+    assert response.response_metadata['token_usage'] == {'input_tokens':20, 'output_tokens':3}
 
 
 def test_wrong_quotes_are_still_rejected(cli, monkeypatch):

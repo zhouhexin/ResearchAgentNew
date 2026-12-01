@@ -112,7 +112,8 @@ def workspace(database_client, monkeypatch, tmp_path):
                 result = {'title': '比较研究', 'background': [], 'common_methods': [],
                           'comparisons': [{'claim': '两篇论文提供研究发现。', 'evidence_refs': refs}],
                           'limitations': [], 'tentative_directions': []}
-        return http.Response(200, json={'id': 'controlled', 'object': 'chat.completion', 'created': 0,
+        usage = {'usage':state['usage']} if 'usage' in state else {}
+        return http.Response(200, json={'id': 'controlled', 'object': 'chat.completion', 'created': 0, **usage,
             'model': body['model'], 'choices': [{'index': 0, 'message': {'role': 'assistant',
                 'content': json.dumps(result)}, 'finish_reason': 'stop'}]})
     monkeypatch.setattr('agent.llm_runtime.DefaultHttpxClient', lambda **kwargs:

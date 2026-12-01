@@ -8,10 +8,12 @@ import os
 from pathlib import Path
 import sqlite3
 
-from fastapi import APIRouter, BackgroundTasks, HTTPException
+from api.lab_dispatch import submit as dispatch_task
+from storage.lab import private_path
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Query
 from fastapi.responses import Response
 from openai import APIConnectionError, APIStatusError, APITimeoutError
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -22,7 +24,8 @@ from api.analyses import model_settings, safe_source
 from api.analysis_results import load_result as load_analysis, load_results, with_current_state
 from api.review_results import complete_review, load_review, with_review_state
 from api.tasks import create_task, update_task
-from api import runtime_bindings, provenance, tasks
+from api import lab_reviews, runtime_bindings, provenance, tasks
+from storage import lab
 from agent.runtime_snapshot import RuntimeUnavailable
 from review.questions import suggest_questions, QUESTION_PROMPT, QuestionSuggestions
 from review.db_guard import verify_sources_in_session
@@ -70,6 +73,9 @@ class ReviewInputsChanged(ValueError):
 
 
 def verify_inputs(session, snapshots, papers):
+    from api.lab_library import shared_dependencies, unavailable_shared
+    if unavailable_shared(key for snapshot in snapshots for key in shared_dependencies(snapshot)):
+        raise ReviewInputsChanged('所选实验室分析已撤回，请重新选择。')
     if not all(result['is_current'] for result in with_current_state(snapshots, session)):
         raise ReviewInputsChanged('所选分析的全文或片段已更新，请重新分析。')
     try:
@@ -211,7 +217,7 @@ def start_question_suggestions(body: ReviewSelection, background_tasks: Backgrou
                                      'model_name': binding.runtime.model if binding else model_name(), 'http_backend': binding.runtime.backend if binding else model_http_backend(), 'read_timeout': settings['timeout'],
                                      **runtime_bindings.metadata(bundle, 'questions')})
         if not task.get('_reused'):
-            background_tasks.add_task(run_question_suggestions, task['id'], snapshots, papers, settings)
+            dispatch_task(background_tasks, run_question_suggestions, task['id'], snapshots, papers, settings)
         return {'task_id': task['id'], 'reused': bool(task.get('_reused'))}
     except RuntimeUnavailable as exc:
         raise runtime_bindings.unavailable(exc) from None
@@ -248,6 +254,10 @@ def draft_payload(task_id, snapshots, papers, topic, request, research_context=N
     if task.get('input_snapshots'):
         from copy import deepcopy
         value['input_snapshots'] = deepcopy(task['input_snapshots'])
+    from api.lab_library import shared_dependencies
+    dependencies = {key for snapshot in snapshots for key in shared_dependencies(snapshot)}
+    if dependencies:
+        value['shared_analysis_ids'] = sorted(dependencies)
     if research_context:value['research_context']=research_context
     if task.get('source_question_task_id'):
         value.update(source_question_task_id=task['source_question_task_id'], question_edited=task.get('question_edited'))
@@ -328,8 +338,9 @@ def run_review(task_id, snapshots, papers, topic, settings, research_context=Non
             code, message = 'REVIEW_FAILED', '综述任务失败，未发布报告，请检查服务日志后重试。'
         if diagnostic is not None or isinstance(exc, (ReviewValidationError, ReviewStructureError)):
             try:
-                ERROR_DIR.mkdir(parents=True, exist_ok=True)
-                (ERROR_DIR / f'{task_id}.json').write_text(json.dumps(exc.diagnostics if isinstance(exc, (ReviewValidationError, ReviewStructureError)) else diagnostic, ensure_ascii=False, indent=2), encoding='utf-8')
+                error_dir = private_path(ERROR_DIR)
+                error_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+                (error_dir / f'{task_id}.json').write_text(json.dumps(exc.diagnostics if isinstance(exc, (ReviewValidationError, ReviewStructureError)) else diagnostic, ensure_ascii=False, indent=2), encoding='utf-8')
             except OSError:
                 logger.warning('无法保存综述诊断：task=%s', task_id)
         logger.warning('多篇综述失败：task=%s error_type=%s code=%s diagnostic=%s', task_id, type(exc).__name__, code, diagnostic)
@@ -391,7 +402,7 @@ def create_review(body,background_tasks,research_context=None):
                                      'model_name': binding.runtime.model if binding else model_name(), 'http_backend': binding.runtime.backend if binding else model_http_backend(), 'read_timeout': settings['timeout'],
                                      **runtime_bindings.metadata(bundle, 'review')})
         if not task.get('_reused'):
-            background_tasks.add_task(run_review, task['id'], snapshots, papers, body.topic, settings, research_context)
+            dispatch_task(background_tasks, run_review, task['id'], snapshots, papers, body.topic, settings, research_context)
         return {'task_id': task['id'], 'reused': bool(task.get('_reused'))}
     except RuntimeUnavailable as exc:
         raise runtime_bindings.unavailable(exc) from None
@@ -469,21 +480,77 @@ def read_review(review_id):
             engine.dispose()
 
 
+class ShareReview(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    preview_sha256: str = Field(pattern=r'^[a-f0-9]{64}$')
+
+
+class RevokeReview(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    share_id: str = Field(pattern=r'^lab_review_[a-f0-9]{32}$')
+
+
+@router.get('/shared')
+def list_shared_reviews(
+    limit: int = Query(20, ge=1, le=50),
+    after: str | None = Query(None, pattern=r'^lab_review_[a-f0-9]{32}$'),
+):
+    return lab_reviews.listing(limit=limit, after=after)
+
+
+@router.get('/{review_id}/sharing')
+def review_sharing(review_id: str):
+    return lab_reviews.state(review_id)
+
+
+@router.post('/{review_id}/sharing')
+def share_review(review_id: str, body: ShareReview):
+    return lab_reviews.state(review_id,approved_hash=body.preview_sha256)
+
+
+@router.post('/{review_id}/sharing/revoke')
+def revoke_review(review_id: str, body: RevokeReview):
+    return lab_reviews.state(review_id,revoke_id=body.share_id)
+
+
+@router.get('/{review_id}/evidence/{reference}')
+def get_shared_review_evidence(review_id: str, reference: str):
+    return lab_reviews.source(review_id,reference)
+
+
+@router.get('/{review_id}/evidence/{reference}/pdf')
+def get_shared_review_pdf(review_id: str, reference: str):
+    return lab_reviews.source(review_id,reference,pdf=True)
+
+
 @router.get('/{review_id}')
 def get_review(review_id: str):
-    return read_review(review_id)[0]
+    if review_id.startswith(lab_reviews.PREFIX):
+        return lab_reviews.view(review_id)
+    payload = read_review(review_id)[0]
+    if lab.enabled():
+        payload['can_manage_share'] = bool(payload.get('publication_gate') and payload.get('draft_source_id'))
+    return payload
 
 
 @router.get('/{review_id}/files/{format}')
 def download_review(review_id: str, format: str):
     if format not in {'json', 'md', 'csv'}:
         raise HTTPException(422, detail='下载格式仅支持 json、md 或 csv。')
-    payload, markdown, csv = read_review(review_id)
-    if format == 'md':
-        markdown = render_saved_review(payload)
+    shared = review_id.startswith(lab_reviews.PREFIX)
+    if shared:
+        payload = lab_reviews.view(review_id)
+        markdown = lab_reviews.exports(payload,'md') if format == 'md' else ''
+        csv = lab_reviews.exports(payload,'csv') if format == 'csv' else ''
+    else:
+        payload, markdown, csv = read_review(review_id)
+        if format == 'md':
+            markdown = render_saved_review(payload)
     content, media_type, filename = {
         'json': (json.dumps(payload, ensure_ascii=False, indent=2), 'application/json', 'literature_review.json'),
         'md': (markdown, 'text/markdown', 'literature_review.md'),
-        'csv': ('\ufeff' + csv, 'text/csv', 'comparison_matrix.csv'),
+        'csv': ('\ufeff' + csv, 'text/csv', 'review_comparisons.csv' if shared else 'comparison_matrix.csv'),
     }[format]
+    from storage.lab_operations import record_export
+    record_export('export_review', payload['id'])
     return Response(content, media_type=media_type, headers={'Content-Disposition': f'attachment; filename="{filename}"', 'X-Content-Type-Options': 'nosniff'})

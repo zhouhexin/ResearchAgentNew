@@ -3,17 +3,23 @@ import hashlib
 import logging
 import os
 import sqlite3
+from contextlib import contextmanager
 from pathlib import Path
 from threading import Lock
 from uuid import uuid4
 
 import pymupdf
+from api.lab_dispatch import fence, submit as dispatch_task
 from fastapi import APIRouter, BackgroundTasks, File, Form, HTTPException, UploadFile
+from sqlalchemy import select, text
 from sqlalchemy.exc import SQLAlchemyError
 
 from api.tasks import create_task, update_task
+from api.pdf_files import local_pdf_path
+from models import DocumentChunk, PaperDocument
+from storage import lab
 from storage.database import make_db
-from storage.db_models import PaperRecord
+from storage.db_models import DocumentChunkRecord, PaperDocumentRecord, PaperRecord
 from storage.document_repository import PaperDocumentRepository
 from tools.document_parser import parse_pdf
 
@@ -22,6 +28,75 @@ UPLOAD_ROOT = Path(__file__).resolve().parents[1] / 'data' / 'pdfs' / 'uploads'
 MAX_PDF_BYTES = 20 * 1024 * 1024
 IMPORT_LOCK = Lock()
 logger = logging.getLogger(__name__)
+
+
+def upload_root():
+    return lab.state_dir() / 'uploads' if lab.enabled() else UPLOAD_ROOT
+
+
+def pdf_path(paper_id: int, digest: str) -> Path:
+    root = upload_root()
+    directory = root / 'blobs' / digest[:2] if lab.enabled() else root / str(paper_id)
+    return directory / f'{digest}.pdf'
+
+
+def file_digest(path: Path) -> str:
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+@contextmanager
+def import_lock(repo, digest: str):
+    with repo.SessionLocal.begin() as session:
+        if session.get_bind().dialect.name == 'postgresql':
+            # Both intake paths use the same lock, including across worker processes.
+            lock_hash = hashlib.sha256(f'researchpilot-pdf:{digest}'.encode()).digest()
+            key = int.from_bytes(lock_hash[:8], 'big', signed=True)
+            session.execute(text('SELECT pg_advisory_xact_lock(:key)'), {'key': key})
+            yield session
+        else:
+            with IMPORT_LOCK:
+                yield session
+
+
+def install_pdf(staged_path: Path, target: Path, digest: str):
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        # Staging and blobs share a filesystem. Readers only see complete files.
+        os.link(staged_path, target)
+    except FileExistsError:
+        if target.is_symlink() or file_digest(target) != digest:
+            raise OSError('已有 PDF 文件的字节指纹不匹配。') from None
+
+
+def existing_pdf(session, paper_id: int, digest: str):
+    doc = PaperDocumentRecord
+    same_paper = doc.paper_id == paper_id
+    # The original content-addressed name binds the stored parse to its PDF bytes.
+    query = select(doc).where(doc.source_type == 'pdf', doc.source_url.endswith(f'/{digest}.pdf'))
+    if not lab.enabled():
+        query = query.where(same_paper)
+    rows = session.scalars(query.order_by(same_paper.desc(), doc.id))
+    for row in rows:
+        path = local_pdf_path(row)
+        if path is None or file_digest(path) != digest:
+            continue
+        records = session.scalars(
+            select(DocumentChunkRecord).where(DocumentChunkRecord.document_id == row.id)
+            .order_by(DocumentChunkRecord.chunk_index)
+        )
+        chunks = [DocumentChunk(item.chunk_index, item.text, item.start_char, item.end_char,
+                                item.page_number, item.section_hint) for item in records]
+        overlap = max((left.end_char - right.start_char for left, right in zip(chunks, chunks[1:])), default=0)
+        document = PaperDocument(row.source_url, 'pdf', row.parser, row.content, chunks,
+                                 row.page_count, max(0, overlap))
+        try:
+            document.validate()
+        except ValueError:
+            continue
+        if document.content_sha256 == row.content_sha256:
+            return row.id if row.paper_id == paper_id else None, document
+    return None, None
 
 
 def database_diagnostic(exc):
@@ -47,21 +122,29 @@ def paper_exists(paper_id):
             engine.dispose()
 
 
-def process_pdf(task_id: str, paper_id: int, staged_path: Path, digest: str):
+def process_pdf(task_id: str, paper_id: int, staged_path: Path, digest: str, *, retain_download=False):
     try:
-        # 同一进程顺序入库，避免同时上传相同 PDF 时产生唯一约束竞争。
-        with IMPORT_LOCK:
-            update_task(task_id, status='running', progress=15, stage='正在提取 PDF 正文和页码')
-            document = parse_pdf(staged_path)
-            update_task(task_id, progress=60, stage='正在校验原文位置并保存全文')
-            target = UPLOAD_ROOT / str(paper_id) / f'{digest}.pdf'
-            target.parent.mkdir(parents=True, exist_ok=True)
-            staged_path.replace(target)
-            document.source_url = target.resolve().as_uri()
-            with PaperDocumentRepository(os.environ['DATABASE_URL']) as repo:
-                document_id = repo.save(paper_id, document)
-            update_task(task_id, status='succeeded', progress=100, result_id=str(document_id),
-                        stage=f'全文已保存：{document.page_count} 页，{len(document.chunks)} 个片段')
+        if file_digest(staged_path) != digest:
+            raise OSError('待入库 PDF 的字节指纹已变化。')
+        target = pdf_path(paper_id, digest)
+        update_task(task_id,status='running',progress=15,stage='正在检查是否已有相同 PDF')
+        with PaperDocumentRepository(os.environ['DATABASE_URL']) as repo, import_lock(repo, digest) as session:
+            document_id, document = existing_pdf(session, paper_id, digest)
+            reused_parse = document is not None
+            if document is None:
+                if retain_download:
+                    with fence():
+                        install_pdf(staged_path, target, digest)
+                document = parse_pdf(staged_path)
+            if document_id is None:
+                update_task(task_id,progress=60,stage='正在校验原文位置并保存全文')
+                with fence():
+                    install_pdf(staged_path, target, digest)
+                    document.source_url = target.resolve().as_uri()
+                    document_id = repo.save(paper_id, document)
+        stage = '已复用原文解析' if reused_parse else '全文已保存'
+        update_task(task_id, status='succeeded', progress=100, result_id=str(document_id),
+                    stage=f'{stage}：{document.page_count} 页，{len(document.chunks)} 个片段')
     except Exception as exc:
         diagnostic=None
         if isinstance(exc, SQLAlchemyError):
@@ -97,7 +180,7 @@ def upload_pdf(
         paper_exists(paper_id)
         if not file.filename or not file.filename.lower().endswith('.pdf'):
             raise HTTPException(422, detail='请选择 PDF 文件。')
-        staging = UPLOAD_ROOT / '.staging'
+        staging = upload_root() / '.staging'
         staging.mkdir(parents=True, exist_ok=True)
         staged_path = staging / f'{uuid4().hex}.pdf'
         digest = hashlib.sha256()
@@ -122,7 +205,7 @@ def upload_pdf(
         except (RuntimeError, ValueError):
             raise HTTPException(422, detail='PDF 已损坏或无法解析，请检查文件。') from None
         task = create_task(paper_id)
-        background_tasks.add_task(process_pdf, task['id'], paper_id, staged_path, digest.hexdigest())
+        dispatch_task(background_tasks, process_pdf, task['id'], paper_id, staged_path, digest.hexdigest())
         staged_path = None  # 后台任务负责清理临时文件。
         return {'task_id': task['id']}
     except (sqlite3.Error, OSError):

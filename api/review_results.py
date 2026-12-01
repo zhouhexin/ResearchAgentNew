@@ -61,11 +61,20 @@ def complete_review(task_id, payload, markdown, csv):
     return result
 
 
-def load_review(review_id):
+def load_owned(review_id):
     with connection() as db:
         initialize(db)
         row = db.execute('SELECT payload,markdown,csv FROM reviews WHERE id=?', (review_id,)).fetchone()
-    return (json.loads(row[0]), row[1], row[2]) if row else None
+    return (json.loads(row[0]),row[1],row[2]) if row else None
+
+
+def load_review(review_id):
+    stored = load_owned(review_id)
+    if stored is None:
+        return None
+    from api.lab_library import require_shared_access, shared_dependencies
+    require_shared_access(shared_dependencies(stored[0]))
+    return stored
 
 
 def with_review_state(payload, session):

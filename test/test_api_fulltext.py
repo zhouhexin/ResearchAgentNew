@@ -3,7 +3,7 @@ import pytest
 
 from api import documents, fulltext, uploads
 from storage.db_models import PaperRecord
-from test.test_api_uploads import client as upload_client, pdf_bytes
+from test.test_api_uploads import client as upload_client, pdf_bytes, upload
 from test.test_api_documents import client as database_client
 from test.test_open_access_pdf import Response, public_dns
 from tools import open_access_pdf as oa
@@ -141,11 +141,15 @@ def test_fetch_download_parse_and_repeat(client, monkeypatch, pdf_bytes):
     assert client.get(docs[0]['pdf_file_url']).content == pdf_bytes
     chunks = client.get(f'/api/v1/documents/{document_id}/chunks').json()['items']
     assert all(c['verification'] == 'location_verified' and c['paper_id'] == 2 for c in chunks)
+    monkeypatch.setattr(uploads, 'parse_pdf', lambda _: pytest.fail('identical PDF should reuse parsing'))
     repeat = client.post('/api/v1/papers/2/documents/fetch')
     repeat_task = client.get('/api/v1/tasks/' + repeat.json()['task_id']).json()
     assert repeat_task['result_id'] == document_id
     assert len(client.get('/api/v1/papers/2/documents').json()) == 1
     assert client.get(f'/api/v1/documents/{document_id}/chunks').json()['items'] == chunks
+    uploaded = upload(client, pdf_bytes, name='same-pdf.pdf')
+    upload_task = client.get('/api/v1/tasks/' + uploaded.json()['task_id']).json()
+    assert upload_task['status'] == 'succeeded' and upload_task['result_id'] == document_id
 
 
 def test_no_open_pdf_and_missing_paper(client, monkeypatch):

@@ -41,7 +41,7 @@ function go(){const e=s.evidence;if(e){s.visible=false;router.push({path:`/paper
    <blockquote v-for="(quote,i) in s.citation.quotes" :key="i" class="evidence-quote">{{quote}}</blockquote>
    <p class="note">内部定位：<code>{{s.reference}}</code>。以上内容来自生成本报告时保存的快照。</p>
   </section>
-  <AsyncState :loading="s.loading" :error="s.error" @retry="s.open(s.reference,s.citation)">
+  <AsyncState :loading="s.loading" :error="s.error" @retry="s.retry">
    <template v-if="s.evidence">
     <p v-if="matchesCurrent&&!pdfUrl&&s.evidence.source_type==='pdf'" class="note warning">原 PDF 文件暂不可读取，仍可查看下方已保存的原文证据。</p>
     <p v-if="!matchesCurrent" class="note warning" role="alert">{{s.citation?.document_id===undefined?'当前原文片段与报告引句不一致':'当前原文与保存的引句或位置不一致'}}，请将上方内容作为历史快照查看，并检查原文版本。</p>

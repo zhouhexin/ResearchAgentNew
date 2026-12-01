@@ -113,9 +113,11 @@ def materialize(answer,provided):
     return answer.answer,findings
 
 
-def register(strategy,timeout=120.0,*,protocol='task-replay-pointers-v1'):
+def register(strategy,timeout=120.0,*,protocol='task-replay-pointers-v1',runtime=None):
     """仅显式新建回放配置时固定实际模型，并登记P0仓库。"""
-    runtime=capture_runtime(read_timeout=timeout,retries=0,trust_env=True,max_output_tokens=strategy.max_output_tokens)
+    runtime=runtime or capture_runtime(read_timeout=timeout,retries=0,trust_env=True,max_output_tokens=strategy.max_output_tokens)
+    if (runtime.max_output_tokens is not None and runtime.max_output_tokens != strategy.max_output_tokens) or runtime.retries != 0:
+        raise RuntimeUnavailable('回放运行配置与固定策略上限不一致。')
     version=AgentVersion.capture(role='analysis',contracts=contract(),tools={'strategy':strategy.model_dump(),'mode':'frozen'},quote_protocol=protocol)
     from api import provenance
     from storage.runtime_versions import save_immutable
@@ -135,7 +137,7 @@ def restore(binding):
     return version,runtime
 
 
-def execute_case(case,binding,invoke=None,before_invoke=None):
+def execute_case(case,binding,invoke=None,before_invoke=None,after_invoke=None):
     version,runtime=restore(binding)
     from evaluation.report_protocol import check_binding
     check_binding(case, version)
@@ -151,6 +153,7 @@ def execute_case(case,binding,invoke=None,before_invoke=None):
         else:
             if before_invoke:before_invoke()
             response=invoke(body,runtime)
+        if after_invoke:after_invoke(response)
         from evaluation.evolution_agent import parse_response
         result=materialize_dialogue(case,parse_response(response,schema).model_dump(),refs)
         restore(binding)
@@ -168,6 +171,7 @@ def execute_case(case,binding,invoke=None,before_invoke=None):
         else:
             if before_invoke:before_invoke()
             response=invoke(provided,runtime)
+        if after_invoke:after_invoke(response)
         result=materialize_case(response,case)
         restore(binding)
         return result
@@ -180,6 +184,7 @@ def execute_case(case,binding,invoke=None,before_invoke=None):
     else:
         if before_invoke:before_invoke()
         response=invoke(provided,runtime)
+    if after_invoke:after_invoke(response)
     raw=response.get('raw') if isinstance(response,dict) else None
     if raw and ((getattr(raw,'response_metadata',{}) or {}).get('finish_reason') in {'length','content_filter'} or (getattr(raw,'additional_kwargs',{}) or {}).get('refusal')):
         raise InvalidEvaluation('回放响应被截断或拒绝。')
@@ -196,7 +201,7 @@ def build_run(dataset,binding,outcomes,split,repetitions,run_id):
         prompt_schema_fingerprint=fingerprint(contract()),tool_config_fingerprint=fingerprint(json.loads(version.tools_json)),outcomes=outcomes)
 
 
-def derive_binding(parent,strategy):
+def derive_binding(parent,strategy,*,preserve_runtime=False):
     """候选沿用原模型/凭据/网络，只修改获准的数据策略和输出上限。"""
     version,runtime=restore(parent)
     tools={'strategy':strategy.model_dump(),'mode':'frozen','parent_agent_version_id':version.id}
@@ -204,7 +209,8 @@ def derive_binding(parent,strategy):
         tools.update({key:value for key,value in json.loads(version.tools_json).items()
                       if key in {'source_request_sha256','source_agent_version_id'}})
     child_version=AgentVersion.capture(role='analysis',contracts=contract(),tools=tools,quote_protocol=version.quote_protocol)
-    child_runtime=RuntimeSnapshot.model_validate(runtime.model_dump()|{'max_output_tokens':strategy.max_output_tokens if runtime.provider!='codex' else None})
+    child_runtime=runtime if preserve_runtime else RuntimeSnapshot.model_validate(
+        runtime.model_dump()|{'max_output_tokens':strategy.max_output_tokens if runtime.provider!='codex' else None})
     from api import provenance
     from storage.runtime_versions import save_immutable
     provenance.transaction(lambda session:(save_immutable(session,child_version),save_immutable(session,child_runtime)))

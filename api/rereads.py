@@ -7,6 +7,7 @@ import os
 import time
 from uuid import uuid4
 
+from api.lab_dispatch import submit as dispatch_task
 from fastapi import APIRouter, BackgroundTasks, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -136,7 +137,7 @@ def enqueue(record, background_tasks):
             'reread_suggestion_index': record['suggestion_index'], 'research_questions': [record['focus']['question']],
             'resumed_from_task_id': previous['id'] if previous else None})
     if not task.get('_reused'):
-        background_tasks.add_task(worker, task['id'])
+        dispatch_task(background_tasks, worker, task['id'])
     return {'task_id': task['id'], 'request_id': record['id'], 'reused': bool(task.get('_reused'))}
 
 
@@ -244,7 +245,7 @@ def worker(task_id):
         binding = runtime_bindings.restore(record['runtime_bindings'], 'analysis')
         selected = replace(context, sources={k: context.sources[k] for k in record['selected_evidence_ids']})
         batches = split_context(selected, binding.settings['batch_size'], binding.settings['batch_max_chars'])
-        store = AnalysisBatchStore(tasks.TASK_DB_PATH)
+        store = AnalysisBatchStore(tasks.database_path())
         store.prepare(record['id'], fingerprint(record), batches)
         @contextmanager
         def factory(**_):
@@ -279,6 +280,10 @@ def worker(task_id):
             supplemental_analysis=added.model_dump(mode='json'),
             batch_summary={**summary, 'scope': 'supplemental', 'stop_reason': 'confirmed_chunks_completed',
                            'batch_size': binding.settings['batch_size']})
+        from api.lab_library import shared_dependencies
+        dependencies = shared_dependencies(baseline)
+        if dependencies:
+            payload['shared_analysis_ids'] = sorted(dependencies)
         payload['document']['source_url'] = analyses.safe_source(payload['document']['source_url'])
         for item in payload['evidence_index'].values(): item['source_url'] = analyses.safe_source(item['source_url'])
         check(union)

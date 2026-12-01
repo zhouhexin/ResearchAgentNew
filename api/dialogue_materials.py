@@ -31,7 +31,7 @@ def match_terms(column, terms):
                  else column.icontains(term, autoescape=True) for term in terms))
 
 
-def library(scope, terms, explicit_ids):
+def library(scope, terms, explicit_ids, *, fixed_text=False):
     engine = None
     try:
         engine, Session = make_db(os.environ['DATABASE_URL'])
@@ -82,9 +82,12 @@ def library(scope, terms, explicit_ids):
                     PaperDocumentRecord.id.desc()).limit(1))
                 if document is not None and session.scalar(select(exists(select(DocumentChunkRecord.id).where(
                         DocumentChunkRecord.document_id == document.id)))):
-                    result.append({'paper_id':paper.id,'title':paper.title,'year':paper.year,
+                    row={'paper_id':paper.id,'title':paper.title,'year':paper.year,
                         'abstract':(paper.abstract or '')[:850],'analysis_id':analysis['id'] if analysis else None,
-                        'document_id':document.id,'document_sha256':document.content_sha256})
+                        'document_id':document.id,'document_sha256':document.content_sha256}
+                    if fixed_text:
+                        row['document_text_sha256']=hashlib.sha256(document.content.encode()).hexdigest()
+                    result.append(row)
             return result
     except SQLAlchemyError as exc:
         raise LibraryQueryError('查询站内文献库失败，请检查后端数据库连接后重新发起研究。') from exc
@@ -109,6 +112,8 @@ def evidence_for(selection, terms, exclude=()):
                 analysis = next((row for row in load_results(paper_id)
                                  if row['id'] == fixed['analysis_id']), None) if fixed['analysis_id'] else None
                 text_hash = hashlib.sha256(document.content.encode()).hexdigest()
+                if fixed.get('document_text_sha256',text_hash)!=text_hash:
+                    raise RuntimeUnavailable('本轮固定全文的文本指纹已变化，请新建任务。')
                 chunks = session.scalars(select(DocumentChunkRecord).where(DocumentChunkRecord.document_id==document.id)
                     .order_by(DocumentChunkRecord.chunk_index)).all()
                 preferred = set(analysis['evidence_index']) if analysis else set()
@@ -116,17 +121,35 @@ def evidence_for(selection, terms, exclude=()):
                     return (sum(term.casefold() in chunk.text.casefold() for term in terms),
                             f'E{chunk.id}' in preferred, -chunk.chunk_index)
                 eligible = (chunk for chunk in chunks if f'P{paper_id}:E{chunk.id}' not in exclude and len(chunk.text)<=4500)
-                for chunk in sorted(eligible,key=rank,reverse=True)[:4]:
-                    value = documents.evidence_payload(chunk,document,paper)
+                selected = sorted(eligible,key=rank,reverse=True)[:4]
+                pdf_url = documents.pdf_preview_url(document, chunks=selected) if selected else None
+                for chunk in selected:
+                    value = documents.evidence_payload(chunk,document,paper,preview=False)
                     if value['verification'] != 'location_verified':
                         raise RuntimeUnavailable('原文证据位置未通过核验。')
-                    value.update(evidence_id=f'P{paper_id}:E{chunk.id}', document_sha256=document.content_sha256,
+                    value.update(evidence_id=f'P{paper_id}:E{chunk.id}', pdf_file_url=pdf_url,
+                                 document_sha256=document.content_sha256,
                                  document_text_sha256=text_hash)
                     value.pop('source_url',None)
                     result.append(value)
     finally:
         engine.dispose()
     return result
+
+
+def verify_selection(selection):
+    engine, Session = make_db(os.environ['DATABASE_URL'])
+    try:
+        with Session() as session:
+            for fixed in selection:
+                paper=session.get(PaperRecord,fixed['paper_id'])
+                document=session.get(PaperDocumentRecord,fixed['document_id'])
+                if (not paper or paper.title!=fixed['title'] or not document or document.paper_id!=paper.id
+                        or document.content_sha256!=fixed['document_sha256']
+                        or hashlib.sha256(document.content.encode()).hexdigest()!=fixed['document_text_sha256']):
+                    raise RuntimeUnavailable('SOP 固定的论文原文已变化，请发起新任务。')
+    finally:
+        engine.dispose()
 
 
 def verify_evidence(evidence):

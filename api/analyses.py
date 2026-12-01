@@ -8,6 +8,7 @@ import sqlite3
 from typing import Literal
 from uuid import uuid4
 
+from api.lab_dispatch import submit as dispatch_task
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Query
 from openai import APIConnectionError, APIStatusError, APITimeoutError
 from pydantic import BaseModel, Field
@@ -21,21 +22,49 @@ from agent.model_diagnostics import model_connection_diagnostic, model_timeout_d
 from agent.paper_analyzer import StructuredAnalysisError
 from agent.batch_analysis import BatchAnalysisFailed, analyze_batches, plan_fingerprint, split_context
 from agent.paper_context import assert_document_unchanged, load_paper_context, verify_paper_context as verify_context, DocumentChangedError
-from api.analysis_results import complete_analysis, load_result, load_results, with_current_state
+from api.analysis_results import (add_sharing_controls, complete_analysis, load_archived_analyses,
+                                  load_result, load_results, with_current_state)
 from api import tasks
 from api import analysis_runtime
 from api import runtime_bindings, provenance
-from agent.runtime_snapshot import RuntimeUnavailable, fingerprint as content_fingerprint
+from agent.runtime_snapshot import RuntimeCodeChanged, RuntimeUnavailable, fingerprint as content_fingerprint
 from api.tasks import create_task, update_task, get_task, connection
 from storage.analysis_batches import AnalysisBatchStore
 from storage.pdf_reparse import ensure_pdf_reading_order
 from api.uploads import paper_exists
 from storage.database import make_db
+from storage.lab import private_path
 from storage.db_models import DocumentChunkRecord, PaperDocumentRecord
 
 router = APIRouter(prefix='/api/v1/analyses', tags=['论文分析'])
 ERROR_DIR = Path(__file__).resolve().parents[1] / 'outputs' / 'api_analysis_errors'
 logger = logging.getLogger(__name__)
+
+
+class ShareApproval(BaseModel):
+    preview_sha256: str = Field(pattern=r'^[0-9a-f]{64}$')
+
+
+class ShareRevocation(BaseModel):
+    share_id: str = Field(pattern=r'^lab_analysis_[0-9a-f]{32}$')
+
+
+@router.get('/{analysis_id}/sharing')
+def analysis_sharing(analysis_id: str):
+    from api.lab_library import share_state
+    return share_state(analysis_id)
+
+
+@router.post('/{analysis_id}/sharing')
+def share_analysis(analysis_id: str, body: ShareApproval):
+    from api.lab_library import share_state
+    return share_state(analysis_id, approved_hash=body.preview_sha256)
+
+
+@router.post('/{analysis_id}/sharing/revoke')
+def revoke_analysis(analysis_id: str, body: ShareRevocation):
+    from api.lab_library import share_state
+    return share_state(analysis_id, revoke_id=body.share_id)
 
 
 class AnalysisRequest(BaseModel):
@@ -88,7 +117,7 @@ def run_analysis(task_id, context, settings, batches=None, run_key=None, fingerp
         if binding:
             analysis_runtime.assert_binding(*binding)
         batches = batches or split_context(context, settings.get('batch_size', 2), settings.get('batch_max_chars', 4000))
-        store = AnalysisBatchStore(tasks.TASK_DB_PATH)
+        store = AnalysisBatchStore(tasks.database_path())
         store.prepare(run_key, fingerprint, batches)
         update_task(task_id, status='running', progress=0, stage='正在检查原文并准备分批分析',
                     document_id=context.document_id, selected_chunks=len(context.sources), total_chunks=context.total_chunks,
@@ -146,6 +175,8 @@ def run_analysis(task_id, context, settings, batches=None, run_key=None, fingerp
             exc = exc.cause
         if isinstance(exc, RuntimeUnavailable):
             code, message = exc.code, str(exc)
+            if isinstance(exc, RuntimeCodeChanged):
+                diagnostic = {'reason':exc.reason}
         elif isinstance(exc, CodexExecutionError):
             code, message, diagnostic = exc.code, str(exc), exc.diagnostic
         elif isinstance(exc, APITimeoutError):
@@ -173,8 +204,9 @@ def run_analysis(task_id, context, settings, batches=None, run_key=None, fingerp
             code, message = 'ANALYSIS_FAILED', '分析任务失败，未发布本次结果，请检查服务日志后重试。'
         if diagnostic is not None or isinstance(exc, (EvidenceValidationError, StructuredAnalysisError)):
             try:
-                ERROR_DIR.mkdir(parents=True, exist_ok=True)
-                (ERROR_DIR / f'{task_id}.json').write_text(json.dumps(diagnostic if diagnostic is not None else exc.diagnostics, ensure_ascii=False, indent=2), encoding='utf-8')
+                error_dir = private_path(ERROR_DIR)
+                error_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+                (error_dir / f'{task_id}.json').write_text(json.dumps(diagnostic if diagnostic is not None else exc.diagnostics, ensure_ascii=False, indent=2), encoding='utf-8')
             except OSError:
                 logger.warning('无法保存分析诊断：task=%s', task_id)
         log_diagnostic = diagnostic
@@ -241,7 +273,8 @@ def start_analysis(body: AnalysisRequest, background_tasks: BackgroundTasks):
                         raise HTTPException(409,detail='该论文已有不同片段预算的快速阅读任务正在运行。')
                     return {'task_id': active['id'], 'reused': True}
         # 文献库执行已固定原文，不在子任务入队时自动替换为新的解析版本。
-        reparsed = None if body.expected_context_sha256 else ensure_pdf_reading_order(os.environ['DATABASE_URL'], body.paper_id, db_factory=make_db)
+        from storage import lab
+        reparsed = None if body.expected_context_sha256 or lab.enabled() else ensure_pdf_reading_order(os.environ['DATABASE_URL'], body.paper_id, db_factory=make_db)
         if reparsed:
             logger.info('分析前已更新 PDF 解析与分片：paper=%s document=%s chunks=%s→%s',
                         body.paper_id, reparsed['document_id'], reparsed['previous_chunks'], reparsed['total_chunks'])
@@ -267,7 +300,7 @@ def start_analysis(body: AnalysisRequest, background_tasks: BackgroundTasks):
             batch_size=body.batch_size, max_chars=max_chars)
         if binding:
             fingerprint = content_fingerprint({'plan': fingerprint, 'version': binding[0].id, 'runtime': binding[1].id})
-        store = AnalysisBatchStore(tasks.TASK_DB_PATH)
+        store = AnalysisBatchStore(tasks.database_path())
         if body.resume_task_id:
             if old.get('plan_fingerprint') != fingerprint:
                 if not reparsed:
@@ -293,12 +326,15 @@ def start_analysis(body: AnalysisRequest, background_tasks: BackgroundTasks):
                       **({'runtime_bindings': bundle} if bundle else {}),
                       **({'source_reparsed': reparsed} if reparsed else {})})
         if not task.get('_reused'):
-            background_tasks.add_task(run_analysis, task['id'], context, settings, batches, run_key, fingerprint, binding)
+            dispatch_task(background_tasks, run_analysis, task['id'], context, settings, batches, run_key, fingerprint, binding)
         return {'task_id': task['id'], 'reused': bool(task.get('_reused')),
                 **({'source_reparsed': True} if reparsed else {})}
     except RuntimeUnavailable as exc:
+        detail = {'code':exc.code, 'message':str(exc), 'retryable':False}
+        if isinstance(exc, RuntimeCodeChanged):
+            detail['reason'] = exc.reason
         raise HTTPException(503 if isinstance(exc, analysis_runtime.RuntimeStorageUnavailable) else 409,
-                            detail={'code': exc.code, 'message': str(exc), 'retryable': False}) from None
+                            detail=detail) from None
     except SQLAlchemyError:
         raise HTTPException(503, detail='暂时无法读取论文原文，请检查数据库。') from None
     except ValueError as exc:
@@ -314,25 +350,34 @@ def start_analysis(body: AnalysisRequest, background_tasks: BackgroundTasks):
 
 @router.get('')
 def list_analyses(paper_id: int | None = Query(default=None, ge=1)):
-    return read_analyses(load_paper_id=paper_id)
+    return read_analyses(load_paper_id=paper_id, include_archived=True)
 
 
-def read_analyses(load_paper_id=None, analysis_id=None):
+def read_analyses(load_paper_id=None, analysis_id=None, *, include_archived=False):
     engine = None
     try:
         if analysis_id is not None:
             payload = load_result(analysis_id)
             if payload is None:
+                archives = load_archived_analyses(analysis_id=analysis_id) if include_archived else []
+                if archives:
+                    return archives[0]
                 raise HTTPException(404, detail='分析结果不存在。')
             payloads = [payload]
         else:
             payloads = load_results(load_paper_id)
-        if not payloads:
-            return []
-        engine, Session = make_db(os.environ['DATABASE_URL'])
-        with Session() as session:
-            values = with_current_state(payloads, session)
-        return values[0] if analysis_id is not None else values
+        values = []
+        if payloads:
+            engine, Session = make_db(os.environ['DATABASE_URL'])
+            with Session() as session:
+                values = with_current_state(payloads, session)
+        if analysis_id is not None:
+            return (add_sharing_controls(values) if include_archived else values)[0]
+        if include_archived:
+            values = add_sharing_controls(values)
+            values.extend(load_archived_analyses(paper_id=load_paper_id))
+            values.sort(key=lambda item: (item['created_at'], item['id']), reverse=True)
+        return values
     except (SQLAlchemyError, sqlite3.Error, OSError):
         raise HTTPException(503, detail='暂时无法读取分析历史或核对原文版本。') from None
     finally:
@@ -357,11 +402,11 @@ def analysis_batch_steps(task_id: str):
     if task.get('type') != 'paper_analysis':
         raise HTTPException(422, detail='这不是论文分析任务。')
     try:
-        return {'task_id': task_id, 'batches': AnalysisBatchStore(tasks.TASK_DB_PATH).steps(task['batch_run_key']) if task.get('batch_run_key') else []}
+        return {'task_id': task_id, 'batches': AnalysisBatchStore(tasks.database_path()).steps(task['batch_run_key']) if task.get('batch_run_key') else []}
     except (sqlite3.Error, OSError):
         raise HTTPException(503, detail='暂时无法读取已保存的批次。') from None
 
 
 @router.get('/{analysis_id}')
 def get_analysis(analysis_id: str):
-    return read_analyses(analysis_id=analysis_id)
+    return read_analyses(analysis_id=analysis_id, include_archived=True)

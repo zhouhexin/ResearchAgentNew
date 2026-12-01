@@ -4,8 +4,7 @@ import os
 import re
 
 from fastapi import APIRouter, HTTPException, Query
-from fastapi.responses import FileResponse
-from api.pdf_files import local_pdf_path
+from api.pdf_files import PdfResponse, PdfSourceChanged, local_pdf_path, pdf_preview_url, source_pdf_digest
 from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -27,12 +26,16 @@ def get_document_file(document_id: int):
             path = local_pdf_path(document)
             if path is None:
                 raise HTTPException(404, detail="该全文没有可读取的本地 PDF，文件可能已移动或删除。")
-            return FileResponse(
-                path, media_type="application/pdf",
-                filename=f"document-{document.id}.pdf",
-                content_disposition_type="inline",
-                headers={"X-Content-Type-Options": "nosniff"},
+            chunks = () if source_pdf_digest(document.source_url) else session.scalars(
+                select(DocumentChunkRecord).where(DocumentChunkRecord.document_id == document_id)
             )
+            try:
+                return PdfResponse(document, path, chunks=chunks)
+            except PdfSourceChanged:
+                raise HTTPException(409, detail={'code':'PDF_SOURCE_CHANGED',
+                    'message':'本地 PDF 与已保存的原文版本不一致，请核对文件或重新导入。'}) from None
+            except OSError:
+                raise HTTPException(404, detail='暂时无法读取已保存的本地 PDF。') from None
     except SQLAlchemyError:
         raise HTTPException(503, detail="暂时无法读取 PDF，请检查数据库连接和数据表。") from None
     finally:
@@ -40,7 +43,7 @@ def get_document_file(document_id: int):
             engine.dispose()
 
 
-def evidence_payload(chunk, document, paper):
+def evidence_payload(chunk, document, paper, *, preview=True):
     location_valid = (
         0 <= chunk.start_char < chunk.end_char <= len(document.content)
         and document.content[chunk.start_char:chunk.end_char] == chunk.text
@@ -60,10 +63,7 @@ def evidence_payload(chunk, document, paper):
         "document_id": document.id,
         "source_type": document.source_type,
         "page_count": document.page_count,
-        "pdf_file_url": (
-            f"/api/v1/documents/{document.id}/file"
-            if local_pdf_path(document) is not None else None
-        ),
+        "pdf_file_url": pdf_preview_url(document, chunks=(chunk,)) if preview else None,
         "chunk_index": chunk.chunk_index,
         "source_url": (
             "本地导入 PDF" if document.source_url.lower().startswith("file:")
@@ -104,8 +104,10 @@ def list_document_chunks(
                 .order_by(DocumentChunkRecord.chunk_index, DocumentChunkRecord.id)
                 .offset((page - 1) * page_size).limit(page_size)
             ).all()
+            url = pdf_preview_url(document, chunks=chunks)
             return {
-                "items": [evidence_payload(chunk, document, paper) for chunk in chunks],
+                "items": [dict(evidence_payload(chunk, document, paper, preview=False), pdf_file_url=url)
+                          for chunk in chunks],
                 "total": total, "page": page, "page_size": page_size,
             }
     except SQLAlchemyError:

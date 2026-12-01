@@ -7,6 +7,7 @@ import sqlite3
 from time import monotonic
 from typing import Literal
 
+from api.lab_dispatch import submit as dispatch_task
 from fastapi import APIRouter, BackgroundTasks, HTTPException
 from openai import APIConnectionError, APIStatusError, APITimeoutError
 from pydantic import BaseModel, ConfigDict, Field
@@ -116,7 +117,7 @@ def start_model_check(body: ModelCheckRequest, background_tasks: BackgroundTasks
                                'check_mode': body.mode, 'read_timeout': body.timeout,
                                'structured_output_method': settings['method'], 'configuration_fingerprint': fingerprint})
         if not task.get('_reused'):
-            background_tasks.add_task(run_model_check, task['id'], mode=body.mode, backend=backend,
+            dispatch_task(background_tasks, run_model_check, task['id'], mode=body.mode, backend=backend,
                                       timeout=body.timeout, method=settings['method'])
         return {'task_id': task['id'], 'reused': bool(task.get('_reused'))}
     except ValueError as exc:

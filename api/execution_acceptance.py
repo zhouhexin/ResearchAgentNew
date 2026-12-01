@@ -159,11 +159,13 @@ def save(plan_id:str,execution_id:str,body:SaveAcceptance):
 def history(plan_id:str,execution_id:str):
     from sqlalchemy import select
     from storage.coverage_reports import CoverageArtifact
+    from storage.lab import artifact_prefix
+    prefix = artifact_prefix() or 'acceptance_'
     with tasks.connection() as db:
         research_execution.initialize(db);research_execution.read_execution(db,plan_id,execution_id)
     # 查询不可变业务记录，不创建新的任务或模型调用。
     def query(session):
-        return [row.payload for row in session.scalars(select(CoverageArtifact).where(CoverageArtifact.id.like('acceptance_%')))]
+        return [row.payload for row in session.scalars(select(CoverageArtifact).where(CoverageArtifact.id.startswith(prefix, autoescape=True)))]
     result=[]
     for envelope in provenance.transaction(query):
         value=envelope['content']
@@ -178,6 +180,8 @@ def read(identifier:str):
     try:
         value=coverage.read(identifier)
         if value.get('kind')!='execution_acceptance':raise HTTPException(404,detail='验收记录不存在。')
+        from api.lab_library import require_shared_access
+        require_shared_access(item['id'] for item in value['inspection']['artifacts'] if item['kind'] == 'analysis')
         try:current=inspect_execution(value['plan_id'],value['execution_id'],Selection(**value['inspection']['selection']))
         except HTTPException as exc:
             if exc.status_code>=500:raise
@@ -197,5 +201,7 @@ def download(identifier:str,format:str):
             '## 保存时程序检查','',*[f"- {c['key']}：{c['status']}；{c['detail']}" for c in record['inspection']['checks']],
             '','## 人工声明','',*[f"- {v['key']}：{v['verdict']}；{v['reason']}" for v in record['manual']],
             '','## 固定产物','',*[f"- {a['kind']}：{a['id']}；SHA256：{a['fingerprint']}" for a in record['inspection']['artifacts']]])+'\n'
+    from storage.lab_operations import record_export
+    record_export('export_acceptance', identifier)
     return Response(content,media_type='application/json' if format=='json' else 'text/markdown',
         headers={'Content-Disposition':f'attachment; filename="research_acceptance.{format}"','X-Content-Type-Options':'nosniff'})

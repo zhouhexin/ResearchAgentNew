@@ -9,6 +9,7 @@ import sqlite3
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+from api.lab_dispatch import submit as dispatch_task
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Query
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
@@ -27,6 +28,7 @@ from agent.runtime_snapshot import RuntimeUnavailable
 from evaluation.claim_quality import (fingerprint, run_reviews, review_run_key, error_info, checked_cache,
                                       atomic_json, request_matches)
 from storage.database import make_db
+from storage.lab import private_path
 from storage.db_models import PaperRecord, PaperDocumentRecord
 
 router = APIRouter(prefix='/api/v1', tags=['辅助语义评审'])
@@ -125,7 +127,7 @@ def configuration(snapshot, settings, binding=None):
 
 
 def item_results(record):
-    folder = RUN_ROOT / record['id'] / record['run_key'][:20] / 'items'
+    folder = private_path(RUN_ROOT) / record['id'] / record['run_key'][:20] / 'items'
     values = []
     for item in record['items']:
         path = folder / f"{item['sample_id']}.json"
@@ -153,6 +155,8 @@ def item_results(record):
 
 
 def public_record(record):
+    from api.lab_library import require_shared_access
+    require_shared_access([record['analysis_id']])
     try:
         verify_snapshot(record['snapshot'])
         current = True
@@ -190,8 +194,8 @@ def import_legacy_results(db, target):
         task_row = db.execute('SELECT payload FROM tasks WHERE id=?', (source['task_id'],)).fetchone()
         if task_row and json.loads(task_row[0])['status'] in {'queued', 'running'}:
             raise HTTPException(409, detail='旧版评审仍在运行，请等待本轮结束后再切换引用方式。')
-        source_dir = RUN_ROOT / source['id'] / expected[:20]
-        target_dir = RUN_ROOT / target['id'] / target['run_key'][:20]
+        source_dir = private_path(RUN_ROOT) / source['id'] / expected[:20]
+        target_dir = private_path(RUN_ROOT) / target['id'] / target['run_key'][:20]
         for item in target['items']:
             key = item['sample_id']
             if key in imported:
@@ -260,7 +264,7 @@ def _run_job(record, task_id):
                       'precheck_failed': '本条原文核验失败', 'not_attempted': '本条尚未请求'}
             owned_update(record, task_id, progress=round(95 * (number - (status == 'requesting')) / total),
                 stage=f'第 {number}/{total} 条：{labels[status]}')
-        _, results = run_reviews(record['items'], factory, RUN_ROOT / record['id'], config,
+        _, results = run_reviews(record['items'], factory, private_path(RUN_ROOT) / record['id'], config,
             method=config['structured_method'], max_input_chars=config['max_input_chars'],
             progress=progress, verify_input=check)
         verify_snapshot(record['snapshot'])
@@ -352,7 +356,7 @@ def start_review(analysis_id: str, background_tasks: BackgroundTasks, resume_rev
             db.execute('INSERT OR REPLACE INTO claim_reviews VALUES (?,?,?,?)',
                        (identifier, analysis_id, record['created_at'], json.dumps(record, ensure_ascii=False)))
             db.execute('INSERT INTO tasks VALUES (?,?)', (task_id, json.dumps(task, ensure_ascii=False)))
-        background_tasks.add_task(run_job, record, task_id)
+        dispatch_task(background_tasks, run_job, record, task_id)
         return {'task_id': task_id, 'review_id': identifier, 'reused': False}
     except RuntimeUnavailable as exc:
         raise runtime_bindings.unavailable(exc) from None

@@ -6,6 +6,7 @@ import os
 import sqlite3
 from uuid import uuid4
 
+from api.lab_dispatch import submit as dispatch_task
 from fastapi import APIRouter, BackgroundTasks, HTTPException
 from openai import APIConnectionError, APIStatusError, APITimeoutError
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -16,6 +17,7 @@ from agent.llm_runtime import analysis_llm, model_name, model_endpoint, model_ht
 from agent.model_diagnostics import model_connection_diagnostic, model_timeout_diagnostic
 from api.analyses import model_settings
 from api.tasks import connection, now, update_task
+from api.provenance import decorate
 
 router = APIRouter(prefix='/api/v1/translations/abstract', tags=['摘要中文翻译'])
 logger = logging.getLogger(__name__)
@@ -145,8 +147,9 @@ def start(body: TranslationRequest, background_tasks: BackgroundTasks):
                     'status': 'queued', 'stage': '等待生成摘要中文翻译', 'progress': 0, 'result_id': None,
                     'error': None, 'created_at': timestamp, 'updated_at': timestamp}
             db.execute('INSERT OR REPLACE INTO abstract_translations VALUES (?,?)', (identifier, json.dumps(record, ensure_ascii=False)))
+            task = decorate(task)
             db.execute('INSERT INTO tasks VALUES (?,?)', (task_id, json.dumps(task, ensure_ascii=False)))
-        background_tasks.add_task(run_translation, identifier, task_id, settings)
+        dispatch_task(background_tasks, run_translation, identifier, task_id, settings)
         return {'task_id': task_id, 'translation_id': identifier, 'reused': False}
     except ValueError as exc:
         raise HTTPException(422, detail=str(exc)) from None

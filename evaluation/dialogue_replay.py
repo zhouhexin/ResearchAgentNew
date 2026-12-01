@@ -75,20 +75,25 @@ def check_case(case):
     return request
 
 
-def request_for(case, strategy):
-    request = check_case(case)
-    prompt, schema = dialogue.CONTRACTS[request.stage]
+def prompt_for_strategy(prompt, strategy):
     guidance = skill_guidance(strategy.skills)
     if strategy.instructions:
         guidance += '\n' + strategy.instructions
     if guidance.strip():
         prompt += '\n离线候选通用指令：\n' + guidance
+    return prompt
+
+
+def request_for(case, strategy):
+    request = check_case(case)
+    prompt, schema = dialogue.CONTRACTS[request.stage]
+    prompt = prompt_for_strategy(prompt, strategy)
     material = {m.id: m for m in case.materials}
 
     def source(ref):
         row = material[ref]
         return {'evidence_id': row.id, 'paper_id': int(row.paper_key[1:]),
-                'paper_title': case.topic, 'text': row.text, 'page_number': row.page_number}
+                'paper_title': row.paper_title or case.topic, 'text': row.text, 'page_number': row.page_number}
 
     refs = request.baseline_refs
     if request.stage == 'dialogue_answer' and strategy.profile == 'conditions_first':

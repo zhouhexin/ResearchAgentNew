@@ -2,6 +2,7 @@
 from copy import deepcopy
 import os
 
+from api.lab_dispatch import submit as dispatch_task
 from fastapi import APIRouter, BackgroundTasks, HTTPException
 from agent.runtime_snapshot import RuntimeUnavailable, fingerprint
 from api import coverage, tasks, runtime_bindings
@@ -39,9 +40,8 @@ def eligible(result):
         and not item['result']['diagnostics'] for item in result['items']))
 
 
-def verify_gate(payload):
-    """最终保存入口也核验门槛，不能直接提交一个伪造的通过标志。"""
-    from api import report_checks
+def publication_records(payload):
+    """Check the sealed draft and review record without restoring a historical runtime."""
     gate = payload.get('publication_gate', {})
     if gate.get('policy') != POLICY or not payload.get('draft_source_id'):
         raise PublicationBlocked('REPORT_REVIEW_REQUIRED', '综述必须完成固定版本的独立审查后才能发布。')
@@ -51,6 +51,17 @@ def verify_gate(payload):
             or result.get('report_sha256') != fingerprint(source)
             or gate.get('result_sha256') != fingerprint(result) or not eligible(result)):
         raise PublicationBlocked('REPORT_REVIEW_BLOCKED', '独立审查未通过或来源不符，保留未发布草稿。')
+    for key in ('paper_ids','analysis_ids','shared_analysis_ids','draft','matrix','evidence_index','synthesis_request',
+                'source_task_id','runtime_bindings','topic','research_context'):
+        if payload.get(key) != source.get(key):
+            raise PublicationBlocked('REPORT_REVIEW_BLOCKED', '发布内容与已审查草稿不一致。')
+    return source, result
+
+
+def verify_gate(payload):
+    """最终保存入口也核验门槛，不能直接提交一个伪造的通过标志。"""
+    from api import report_checks
+    _, result = publication_records(payload)
     record = coverage.read(result['request_id'])
     report, binding = report_checks.verify(record)
     from review.report_review import units
@@ -59,10 +70,6 @@ def verify_gate(payload):
             report_checks.checked_success(item, record, unit, report, binding) != item
             for item, unit in zip(result['items'], expected)):
         raise PublicationBlocked('REPORT_REVIEW_BLOCKED', '独立审查条目与草稿不符。')
-    for key in ('paper_ids','analysis_ids','draft','matrix','evidence_index','synthesis_request',
-                'source_task_id','runtime_bindings','topic','research_context'):
-        if payload.get(key) != source.get(key):
-            raise PublicationBlocked('REPORT_REVIEW_BLOCKED', '发布内容与已审查草稿不一致。')
 
 
 def publish(task_id, draft_id):
@@ -163,5 +170,5 @@ def resume_publication(draft_id: str, background_tasks: BackgroundTasks):
             stage='等待继续发布前审查', metadata={'draft_id':draft_id,
                 **runtime_bindings.metadata(source['runtime_bindings'], 'review')})
     if not task.get('_reused'):
-        background_tasks.add_task(resume_worker, task['id'], draft_id)
+        dispatch_task(background_tasks, resume_worker, task['id'], draft_id)
     return {'task_id':task['id'], 'draft_id':draft_id}

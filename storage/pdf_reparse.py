@@ -2,7 +2,7 @@
 import pymupdf
 from sqlalchemy import select, func
 
-from api.pdf_files import local_pdf_path
+from api.pdf_files import PdfSourceChanged, local_pdf_path, source_pdf_digest, verify_pdf
 from storage.database import make_db
 from storage.db_models import PaperDocumentRecord, DocumentChunkRecord
 from storage.document_repository import PaperDocumentRepository
@@ -21,6 +21,11 @@ def ensure_pdf_reading_order(database_url, paper_id, *, db_factory=None):
             path = local_pdf_path(row)
             if path is None:
                 return None  # 远程来源或文件已移动时，不替换既有原文。
+            if source_pdf_digest(row.source_url):
+                try:
+                    verify_pdf(row, path)
+                except PdfSourceChanged:
+                    raise ValueError('本地 PDF 的字节指纹与已保存版本不一致，请重新导入。') from None
             document_id, source_url, old_hash, old_parser = row.id, row.source_url, row.content_sha256, row.parser
             old_count = session.scalar(select(func.count()).select_from(DocumentChunkRecord).where(
                 DocumentChunkRecord.document_id == document_id))

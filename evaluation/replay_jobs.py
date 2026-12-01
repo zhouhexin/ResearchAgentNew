@@ -26,8 +26,15 @@ def permission_check(dataset_id,dataset):
     from api import provenance
     from sqlalchemy import select
     from storage.coverage_reports import CoverageArtifact
+    from storage.research_experiments import LAB_OFFLINE
+    if LAB_OFFLINE.get():
+        from evaluation.lab_contributions import validate_cases
+        provenance.transaction(lambda session: validate_cases(session, dataset))
+    elif any(case.lab_origin is not None for case in dataset.cases):
+        raise RuntimeUnavailable('实验室授权材料须在实验室离线命名空间内校验。')
+    prefix = 'lab_eval_experiment_' if LAB_OFFLINE.get() else 'experiment_'
     def read(session):
-        return [r.payload for r in session.scalars(select(CoverageArtifact).where(CoverageArtifact.id.like('experiment_%')))]
+        return [r.payload for r in session.scalars(select(CoverageArtifact).where(CoverageArtifact.id.startswith(prefix, autoescape=True)))]
     for envelope in provenance.transaction(read):
         value=envelope['content']
         if value.get('artifact_kind')=='evaluation_withdrawal' and value['content']['dataset_artifact_id']==dataset_id:
@@ -50,6 +57,7 @@ def prepare(spec):
 
 
 def run_job(identifier,path,reserve_parent=None):
+    from storage.research_experiments import LAB_OFFLINE
     spec=ReplayJob.model_validate(get(identifier,'task_replay_job'))
     _,dataset,binding=prepare(spec)
     if spec.parent_experiment_id and reserve_parent is None:
@@ -84,15 +92,24 @@ def run_job(identifier,path,reserve_parent=None):
                     provenance.transaction(lambda session:save_immutable(session,runtime))
                     actual={**binding,'runtime':runtime.model_dump(),'runtime_snapshot_id':runtime.id}
                     def before_invoke():
-                        store.check_deadline(identifier,token,value['deadline'])
-                        store.mark_started(identifier,token,item_id,runtime.id)
-                    try:
-                        answer,findings=execute_case(case,actual,before_invoke=before_invoke)
                         permission_check(spec.dataset_artifact_id,dataset)
                         store.check_deadline(identifier,token,value['deadline'])
-                        outcome=Outcome(case_id=case.id,repetition=repetition,input_hash=case.input_hash,status='succeeded',answer=answer,findings=findings,human_judgments=[],seconds=time.time()-started,calls=1)
+                        store.mark_started(identifier,token,item_id,runtime.id)
+                    usage = {}
+                    def after_invoke(reply):
+                        from storage.lab_operations import received_usage
+                        measured = received_usage(reply)
+                        usage['tokens'] = measured.get('total_tokens')
+                        if measured.get('currency') == 'USD':
+                            usage['cost'] = float(measured['reported_cost'])
+                    try:
+                        callbacks = {'after_invoke':after_invoke} if LAB_OFFLINE.get() else {}
+                        answer,findings=execute_case(case,actual,before_invoke=before_invoke,**callbacks)
+                        permission_check(spec.dataset_artifact_id,dataset)
+                        store.check_deadline(identifier,token,value['deadline'])
+                        outcome=Outcome(case_id=case.id,repetition=repetition,input_hash=case.input_hash,status='succeeded',answer=answer,findings=findings,human_judgments=[],seconds=time.time()-started,calls=1,**usage)
                     except Exception as exc:
-                        outcome=Outcome(case_id=case.id,repetition=repetition,input_hash=case.input_hash,status='failed',answer='',findings=[],human_judgments=[],error_code=getattr(exc,'code','TASK_REPLAY_FAILED'),seconds=time.time()-started,calls=1)
+                        outcome=Outcome(case_id=case.id,repetition=repetition,input_hash=case.input_hash,status='failed',answer='',findings=[],human_judgments=[],error_code=getattr(exc,'code','TASK_REPLAY_FAILED'),seconds=time.time()-started,calls=1,**usage)
                     call={'pending':False,'outcome':outcome.model_dump(),'attempt':attempt,'runtime_snapshot_id':runtime.id,'agent_version_id':binding['agent_version_id']}
                     store.finish_item(identifier,token,item_id,call)
                     if outcome.status=='succeeded':break
@@ -109,7 +126,9 @@ def run_job(identifier,path,reserve_parent=None):
     outcomes=[]
     for key,item in latest.items():
         values=[v['outcome'] for v in attempts.values() if (v['outcome']['case_id'],v['outcome']['repetition'])==key]
-        outcomes.append(Outcome.model_validate(item['outcome']|{'calls':sum(v['calls'] for v in values) if all(v['calls'] is not None for v in values) else None,'seconds':sum(v['seconds'] for v in values) if all(v['seconds'] is not None for v in values) else None}))
+        usage = {metric:sum(v[metric] for v in values) if all(v[metric] is not None for v in values) else None
+                 for metric in ('calls','seconds','tokens','cost')}
+        outcomes.append(Outcome.model_validate(item['outcome']|usage))
     run=build_run(dataset,binding,outcomes,spec.split,spec.repetitions,identifier)
     result={'job_id':identifier,'run':run.model_dump(),'attempts':attempts,'checkpoint':store.create(identifier,config),
         'completed_at':time.time(),'semantic_review':'not_collected','actual_registry_checked':True}

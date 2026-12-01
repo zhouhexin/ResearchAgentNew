@@ -6,6 +6,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from api.analysis_runtime import RuntimeStorageUnavailable
 from storage.database import make_db
+from storage import lab
 from storage.research_provenance import InteractionRecord, save_once, save_revision, read_revision
 
 FIELDS = ('interaction_id', 'root_task_id', 'parent_task_id', 'plan_id', 'plan_revision', 'plan_snapshot_id',
@@ -16,7 +17,8 @@ FIELDS = ('interaction_id', 'root_task_id', 'parent_task_id', 'plan_id', 'plan_r
 def transaction(action):
     engine, Session = make_db(os.environ['DATABASE_URL'])
     try:
-        with Session.begin() as session:
+        from api.lab_dispatch import fence
+        with fence(), Session.begin() as session:
             return action(session)
     except SQLAlchemyError:
         raise RuntimeStorageUnavailable('P0 溯源仓库不可用，请检查连接并执行 python -m storage.init_runtime_versions。') from None
@@ -27,6 +29,9 @@ def transaction(action):
 def decorate(task, *, source=None, parent_task_id=None):
     """只为新固定配置任务记录来源；被复用的任务不改写父任务。"""
     from api import tasks
+    who = lab.actor()
+    if who is not None:
+        task['owner_id'] = who.id
     source = source or tasks.CURRENT_TASK.get() or {}
     inherited = {key: source[key] for key in FIELDS if key in source}
     if inherited.get('root_task_id'):
@@ -47,7 +52,7 @@ def decorate(task, *, source=None, parent_task_id=None):
                        'research_questions': task.get('research_questions', []),
                        'scope': task.get('research_scope'), 'created_at': task['created_at'],
                        'evaluation_allowed': False, 'evaluation_permission_source': None}
-        transaction(lambda session: save_once(session, InteractionRecord, interaction['id'], interaction))
+        transaction(lambda session: save_once(session, InteractionRecord, lab.artifact_key(interaction['id']), interaction))
     return task
 
 
@@ -64,8 +69,8 @@ def plan_fields(plan):
 def freeze_plan(plan):
     if not plan.get('interaction_id'):
         return None
-    return transaction(lambda session: save_revision(session, plan))
+    return transaction(lambda session: save_revision(session, plan, key=lab.artifact_key))
 
 
 def load_plan_revision(identifier):
-    return transaction(lambda session: read_revision(session, identifier))
+    return transaction(lambda session: read_revision(session, identifier, key=lab.artifact_key))

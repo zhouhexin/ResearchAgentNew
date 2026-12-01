@@ -1,5 +1,9 @@
 import type {DialogueReply,DialogueRun} from '../types/dialogue'
+import type {LabMemoryItem,LabMemoryList,LabMemoryNote,MemoryItem,MemoryNote} from '../types/memory'
+import type {Contribution,ReleaseDecision,ReleaseState} from '../types/lab-evaluation'
+import type {SopDraft,SopPair,SopSelection,SopTemplate,SopVersion} from '../types/sop'
 import {http} from './http'
+import {session} from './session'
 import type {ResearchExecution} from '../types/execution'
 import {demoRequest} from './demo'
 import {cleanParams} from './utils'
@@ -7,11 +11,43 @@ import type {ResearchPlan,ResearchPlanRecord} from '../types/planning'
 import type {ResearchSearchResponse} from '../types/research-search'
 import type {AbstractTranslationResponse} from '../types/translation'
 import type {ClaimReviewRecord} from '../types/claim-review'
-import type {AnalysisResult,DocumentSummary,EvidenceRecord,Health,PageResult,PaperSummary,ReviewResult,ReviewComparison,SearchPaper,VenueSummary,TaskInfo,HttpBackend,ModelCheckMode} from '../types/research'
-export const mode=()=>localStorage.getItem('rp-data-mode')||import.meta.env.VITE_DATA_MODE||'demo'
+import type {SharedReviewSummary} from '../types/research'
+import type {AnalysisResult,AnalysisSharing,DocumentSummary,EvidenceRecord,Health,PageResult,PaperSummary,ReviewResult,ReviewSharing,ReviewComparison,SearchPaper,VenueSummary,TaskInfo,HttpBackend,ModelCheckMode} from '../types/research'
+export const mode=()=>session.enabled?'api':localStorage.getItem('rp-data-mode')||import.meta.env.VITE_DATA_MODE||'demo'
 async function request<T>(method:string,path:string,data?:unknown,params?:Record<string,unknown>):Promise<T>{const cleanedParams=cleanParams(params);if(mode()==='demo')return demoRequest<T>(method,path,data,cleanedParams);return(await http.request<T>({method,url:path,data,params:cleanedParams,...(data instanceof FormData?{timeout:120000}:path.startsWith('/venues/')?{timeout:240000}:path==='/agent/chat'?{timeout:600000}:{})})).data}
 export const api={
- startDialogue:(message:string,request_id:string)=>request<{task_id:string}>('POST','/agent/runs',{message,request_id}),
+ researchSops:()=>request<{templates:SopTemplate[];items:SopVersion[]}>('GET','/sops'),
+ createSop:(body:SopDraft)=>request<SopVersion>('POST','/sops',body),
+ reviseSop:(item:SopVersion,body:SopDraft)=>request<SopVersion>(
+   'POST',`/sops/${encodeURIComponent(item.id)}/revisions`,{...body,expected_revision:item.latest_revision}),
+ activateSop:(item:SopVersion,pairs:SopPair[])=>request<SopVersion>(
+   'POST',`/sops/${encodeURIComponent(item.id)}/revisions/${item.revision}/activate`,{expected_active:item.active_revision,pairs}),
+ revokeSop:(item:SopVersion)=>request<SopVersion>(
+   'POST',`/sops/${encodeURIComponent(item.id)}/revisions/${item.revision}/revoke`,{expected_active:item.active_revision}),
+ disableSop:(item:SopVersion)=>request<void>(
+   'POST',`/sops/${encodeURIComponent(item.id)}/disable`,{expected_active:item.active_revision}),
+ evaluationContributions:()=>request<{items:Contribution[]}>('GET','/lab-evaluation/contributions'),
+ grantEvaluation:(task_id:string)=>request<Contribution>('POST','/lab-evaluation/contributions',{task_id,confirmed:true}),
+ withdrawEvaluation:(id:string)=>request<Contribution>('POST',`/lab-evaluation/contributions/${encodeURIComponent(id)}/revoke`),
+ answerRelease:()=>request<ReleaseState>('GET','/lab-evaluation/release'),
+ answerDecision:(id:string)=>request<ReleaseDecision>('GET',`/lab-evaluation/release/decisions/${encodeURIComponent(id)}`),
+ publishAnswer:(decision_id:string,expected_revision:number,percent:number,reason:string,monitoring_review_id?:string)=>request<void>(
+   'POST','/lab-evaluation/release/publish',{decision_id,expected_revision,percent,reason,monitoring_review_id}),
+ rollbackAnswer:(expected_revision:number)=>request<void>('POST','/lab-evaluation/release/rollback',{expected_revision}),
+ startDialogue:(message:string,request_id:string,useMemory=false,useLabMemory=false,sop?:SopSelection)=>request<{task_id:string}>(
+   'POST','/agent/runs',{message,request_id,...(useMemory?{use_personal_memory:true}:{}),...(useLabMemory?{use_lab_memory:true}:{}),...(sop?{sop}:{})}),
+ personalMemory:()=>request<{items:MemoryItem[]}>('GET','/memory'),
+ createMemory:(note:MemoryNote)=>request<MemoryItem>('POST','/memory',note),
+ updateMemory:(item:MemoryItem,note:MemoryNote,status:'active'|'disabled')=>request<MemoryItem>('PATCH',`/memory/${encodeURIComponent(item.id)}`,{expected_revision:item.revision,note,status}),
+ revokeMemory:(item:MemoryItem)=>request<MemoryItem>('POST',`/memory/${encodeURIComponent(item.id)}/revoke`,{expected_revision:item.revision}),
+ labMemory:(view:LabMemoryList,offset:number)=>request<{items:LabMemoryItem[];has_more:boolean;page_size:number}>('GET','/memory/lab',undefined,{view,offset}),
+ submitLabMemory:(note:LabMemoryNote,consent:boolean)=>request<LabMemoryItem>('POST','/memory/lab',{note,consent}),
+ reviewLabMemory:(item:LabMemoryItem,decision:'approve'|'reject',reason:string)=>request<LabMemoryItem>(
+   'POST',`/memory/lab/${encodeURIComponent(item.id)}/review`,{expected_revision:item.revision,decision,reason}),
+ revokeLabMemory:(item:LabMemoryItem)=>request<LabMemoryItem>(
+   'POST',`/memory/lab/${encodeURIComponent(item.id)}/revoke`,{expected_revision:item.revision}),
+ labMemorySource:(item:LabMemoryItem)=>request<EvidenceRecord>(
+   'GET',`/memory/lab/${encodeURIComponent(item.id)}/source`,undefined,{revision:item.revision}),
  dialogueRun:(id:string)=>request<DialogueRun>('GET',`/agent/runs/${encodeURIComponent(id)}`),
  replyDialogue:(id:string,body:DialogueReply)=>request<{task_id:string}>('POST',`/agent/runs/${encodeURIComponent(id)}/reply`,body),
  reviewDraft:(id:string)=>request<import('../types/report-check').ReviewDraftSource>('GET',`/reviews/drafts/${encodeURIComponent(id)}`),
@@ -20,6 +56,15 @@ export const api={
  reportCheck:(id:string,result:string)=>request<import('../types/report-check').ReportCheckResult>('GET',`/reviews/${encodeURIComponent(id)}/checks/${encodeURIComponent(result)}`),
  startReportCheck:(id:string,kind:import('../types/report-check').CheckKind,resume_request_id?:string,budget?:{max_calls:number;total_seconds:number})=>request<{task_id:string;request_id:string}>('POST',`/reviews/${encodeURIComponent(id)}/checks`,{kind,...budget,...(resume_request_id?{resume_request_id}:{})}),
  handoffReport:(id:string,body:Record<string,unknown>)=>request<{artifact_id:string;issues:unknown[]}>('POST',`/evaluation/reports/${encodeURIComponent(id)}/handoff`,body),
+ analysisSharing:(id:string)=>request<AnalysisSharing>('GET',`/analyses/${encodeURIComponent(id)}/sharing`),
+ shareAnalysis:(id:string,preview_sha256:string)=>request<AnalysisSharing>('POST',`/analyses/${encodeURIComponent(id)}/sharing`,{preview_sha256}),
+ revokeAnalysis:(id:string,share_id:string)=>request<AnalysisSharing>('POST',`/analyses/${encodeURIComponent(id)}/sharing/revoke`,{share_id}),
+ sharedReviews:(after?:string)=>request<{items:SharedReviewSummary[];next_cursor:string|null}>(
+   'GET','/reviews/shared',undefined,{after}),
+ reviewSharing:(id:string)=>request<ReviewSharing>('GET',`/reviews/${encodeURIComponent(id)}/sharing`),
+ shareReview:(id:string,preview_sha256:string)=>request<ReviewSharing>('POST',`/reviews/${encodeURIComponent(id)}/sharing`,{preview_sha256}),
+ revokeReview:(id:string,share_id:string)=>request<ReviewSharing>('POST',`/reviews/${encodeURIComponent(id)}/sharing/revoke`,{share_id}),
+ sharedReviewEvidence:(id:string,ref:string)=>request<EvidenceRecord>('GET',`/reviews/${encodeURIComponent(id)}/evidence/${encodeURIComponent(ref)}`),
  claimReviews:(id:string)=>request<{items:ClaimReviewRecord[]}>('GET',`/analyses/${encodeURIComponent(id)}/claim-reviews`),
  claimReview:(id:string)=>request<ClaimReviewRecord>('GET',`/claim-reviews/${encodeURIComponent(id)}`),
  startClaimReview:(id:string,resume_review_id?:string,new_run=false)=>request<{task_id:string;review_id:string;reused:boolean}>('POST',`/analyses/${encodeURIComponent(id)}/claim-reviews`,undefined,{resume_review_id,...(new_run?{new_run:true}:{})}),
@@ -61,6 +106,7 @@ export const api={
  suggestReviewQuestions:(paper_ids:number[],analysis_ids:string[])=>request<{task_id:string;reused?:boolean}>('POST','/reviews/questions',{paper_ids,analysis_ids}),
  startReview:(paper_ids:number[],topic:string,analysis_ids?:string[],source_question_task_id?:string)=>request<{task_id:string;reused?:boolean}>('POST','/reviews',{paper_ids,topic,analysis_ids,source_question_task_id}),review:(id:string)=>request<ReviewResult>('GET',`/reviews/${encodeURIComponent(id)}`),
  tasks:(p:Record<string,unknown>={})=>request<PageResult<TaskInfo>>('GET','/tasks',undefined,p),task:(id:string)=>request<TaskInfo>('GET',`/tasks/${encodeURIComponent(id)}`),
+ cancelTask:(id:string)=>request<{task_id:string}>('POST',`/tasks/${encodeURIComponent(id)}/cancel`),
  chat:(message:string,session_id:string|null)=>request<{session_id:string;answer:string;citations:string[];tools_used:{name:string;status:string}[];citation_status:string}>('POST','/agent/chat',{message,session_id}),
  evaluationCapabilities:()=>request<Record<string,unknown>>('GET','/evaluation/capabilities'),
  evaluationAction:(action:string,content:Record<string,unknown>)=>request<Record<string,unknown>>('POST',`/evaluation/${action}`,{content}),

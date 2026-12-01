@@ -9,6 +9,7 @@ from uuid import uuid4
 from typing import Literal
 from agent.fast_reading import VERSION as FAST_VERSION
 
+from api.lab_dispatch import submit as dispatch_task
 from fastapi import APIRouter, BackgroundTasks, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -45,6 +46,8 @@ class LibraryPaperSelection(BaseModel):
     model_config = ConfigDict(extra='forbid')
     paper_id: int = Field(ge=1)
     analysis_id: str | None = Field(default=None, min_length=1, max_length=100)
+    expected_document_id: int | None = Field(default=None,ge=1)
+    expected_document_sha256: str | None = Field(default=None,pattern=r'^[a-f0-9]{64}$')
 
 
 class LibraryExecutionRequest(BaseModel):
@@ -77,6 +80,9 @@ def verify_library_analysis(snapshot):
             document = session.get(PaperDocumentRecord, copy['document']['id'])
             if document is None:
                 raise RuntimeUnavailable('选定分析的原文缺失。')
+            from api.analysis_results import with_current_state
+            if not with_current_state([copy], session)[0]['is_current']:
+                raise RuntimeUnavailable('选定分析的全文或已读片段已变化。')
             copy['document']['source_url'] = document.source_url
             for evidence in copy['evidence_index'].values():
                 evidence['source_url'] = document.source_url
@@ -109,6 +115,10 @@ def prepare_library_paper(selection, scope):
         context = library_context(selection.paper_id, scope)
         document = next(doc for doc in docs if doc['id'] == context.document_id)
         context_hash = context_identity(context)
+    if ((selection.expected_document_id is not None and document['id']!=selection.expected_document_id)
+            or (selection.expected_document_sha256 is not None and
+                document['content_sha256']!=selection.expected_document_sha256)):
+        raise RuntimeUnavailable('文献库解析版本与 SOP 固定输入不一致，请重新选择论文。')
     return {'candidate_id': f'library:P{selection.paper_id}', 'paper_id': selection.paper_id, 'title': paper['title'],
         'screening': {'decision': 'uncertain', 'basis': 'user_library_selection'},
         'library_input': {'document_id': document['id'], 'content_sha256': document['content_sha256'],
@@ -152,12 +162,18 @@ def read_execution(db,plan_id,execution_id):
 
 
 def public_execution(db,run):
+    from api.lab_library import unavailable_shared
     run=public_run(db,deepcopy(run))
+    unavailable = unavailable_shared(item['analysis'].get('analysis_id') for item in run['papers'])
     for item in run['papers']:
+        if item['analysis'].get('analysis_id') in unavailable:
+            item['analysis'].update(status='failed',error={'code':'LAB_ANALYSIS_SHARE_UNAVAILABLE',
+                'message':'所选实验室分析已撤回。请新建一轮并选择其他版本。','retryable':False})
+            run['status'] = 'failed'
         for step in execution_steps(run):
             child=item[step].get('task_id')
             row=db.execute('SELECT payload FROM tasks WHERE id=?',(child,)).fetchone() if child else None
-            item[step]['task']=json.loads(row[0]) if row else None
+            item[step]['task']=tasks.public_task(json.loads(row[0])) if row else None
     return run
 
 
@@ -449,7 +465,7 @@ def start_library_execution(plan_id: str, body: LibraryExecutionRequest, backgro
                     for item in run['papers']:
                         item['review'] = {'status': 'pending'}
             enqueue(db, run)
-        background_tasks.add_task(run_execution, run)
+        dispatch_task(background_tasks, run_execution, run)
         return {'task_id': run['task_id'], 'execution_id': run['id'], 'reused': False}
     except RuntimeUnavailable as exc:
         raise runtime_bindings.unavailable(exc) from None
@@ -499,7 +515,7 @@ def start_execution(plan_id:str,body:ExecutionRequest,background_tasks:Backgroun
                     for item in run['papers']:
                         item['review'] = {'status': 'pending'}
             enqueue(db,run)
-        background_tasks.add_task(run_execution,run)
+        dispatch_task(background_tasks, run_execution,run)
         return dict(task_id=run['task_id'],execution_id=run['id'],reused=False)
     except RuntimeUnavailable as exc:raise runtime_bindings.unavailable(exc) from None
     except (sqlite3.Error,OSError):raise HTTPException(503,detail='暂时无法创建计划执行记录。') from None
@@ -510,13 +526,15 @@ def resume_execution(plan_id:str,execution_id:str,background_tasks:BackgroundTas
     try:
         with tasks.connection() as db:
             initialize(db);db.execute('BEGIN IMMEDIATE');run=read_execution(db,plan_id,execution_id)
+            from api.lab_library import require_shared_access
+            require_shared_access(item['analysis'].get('analysis_id') for item in run['papers'])
             active=active_execution(db,plan_id)
             if active:
                 if active['id']!=execution_id:raise HTTPException(409,detail='同一计划已有其他执行任务运行中。')
                 return dict(task_id=active['task_id'],execution_id=execution_id,reused=True)
             if public_run(db,run)['status']=='succeeded':return dict(task_id=run['task_id'],execution_id=execution_id,reused=True)
             enqueue(db,run)
-        background_tasks.add_task(run_execution,run)
+        dispatch_task(background_tasks, run_execution,run)
         return dict(task_id=run['task_id'],execution_id=execution_id,reused=False)
     except RuntimeUnavailable as exc:raise runtime_bindings.unavailable(exc) from None
     except (sqlite3.Error,OSError):raise HTTPException(503,detail='暂时无法继续执行。') from None

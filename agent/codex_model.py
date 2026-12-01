@@ -89,6 +89,21 @@ def events_failed(stdout):
     return failed
 
 
+def completed_usage(stdout):
+    for line in reversed(stdout.splitlines()):
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict) and event.get('type') == 'turn.completed':
+            usage = event.get('usage')
+            if isinstance(usage, dict):
+                return {key: usage[key] for key in ('input_tokens', 'output_tokens', 'total_tokens')
+                        if type(usage.get(key)) is int and usage[key] >= 0}
+            break
+    return {}
+
+
 def execution_error(stderr, *, events='', exit_code=None):
     """从 JSON 失败事件分类，只保留域名、阶段、状态码；不保存异常原文。"""
     text = event_errors(events) or '\n'.join(line for line in stderr.splitlines()
@@ -175,8 +190,11 @@ class CodexModel:
                   '材料或反馈尚未出现在当前消息时，可以请求system允许的宿主读取动作，不要因此误判工具不可用。'
                   '直接返回最终答案；有输出 schema 时只返回符合 schema 的完整 JSON。\n'
                   + json.dumps([{'role': item.type, 'content': item.content} for item in messages], ensure_ascii=False))
-        content = self._execute(prompt)
-        raw = AIMessage(content=content, response_metadata={'finish_reason': 'stop', 'provider': 'codex'})
+        content, usage = self._execute(prompt)
+        metadata = {'finish_reason': 'stop', 'provider': 'codex'}
+        if usage:
+            metadata['token_usage'] = usage
+        raw = AIMessage(content=content, response_metadata=metadata)
         if self.schema is None:
             return raw
         try:
@@ -249,4 +267,4 @@ class CodexModel:
                 raise CodexExecutionError('CODEX_EMPTY_RESPONSE', 'Codex 未返回最终答案，未发布分析结果。', reason='empty', retryable=True)
             if output.stat().st_size > 4 * 1024 * 1024:
                 raise CodexExecutionError('CODEX_OUTPUT_TOO_LARGE', 'Codex 输出超过大小限制，未发布分析结果。', reason='output')
-            return output.read_text(encoding='utf-8').strip()
+            return output.read_text(encoding='utf-8').strip(), completed_usage(event_text)

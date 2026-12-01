@@ -33,15 +33,16 @@ def save_once(session, record_type, identifier, payload):
     return identifier
 
 
-def save_revision(session, plan):
+def save_revision(session, plan, *, key=lambda value: value):
     content = {key: value for key, value in plan.items() if key not in {'capabilities', 'plan_snapshot_id'}}
     payload = {'content': content, 'content_sha256': fingerprint(content)}
     identifier = f"{plan['id']}:{plan['revision']}:{payload['content_sha256']}"
-    return save_once(session, PlanRevisionRecord, identifier, payload)
+    save_once(session, PlanRevisionRecord, key(identifier), payload)
+    return identifier
 
 
-def read_revision(session, identifier):
-    record = session.get(PlanRevisionRecord, identifier)
+def read_revision(session, identifier, *, key=lambda value: value):
+    record = session.get(PlanRevisionRecord, key(identifier))
     if record is None:
         raise RuntimeUnavailable('原计划修订快照不存在。')
     if fingerprint(record.payload['content']) != record.payload['content_sha256']:

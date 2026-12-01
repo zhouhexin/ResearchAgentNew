@@ -56,32 +56,66 @@ def test_upload_parse_save_preview_and_evidence(client, pdf_bytes):
     assert not list((uploads.UPLOAD_ROOT / '.staging').glob('*.pdf'))
 
 
-def test_repeat_upload_keeps_document_and_evidence_ids(client, pdf_bytes):
+def test_preview_checks_original_pdf_bytes_before_serving_ranges(client, pdf_bytes):
+    first = upload(client, pdf_bytes)
+    task = client.get('/api/v1/tasks/' + first.json()['task_id']).json()
+    assert task['status'] == 'succeeded'
+    document_id = task['result_id']
+    chunk = client.get(f'/api/v1/documents/{document_id}/chunks').json()['items'][0]
+    path, = (uploads.UPLOAD_ROOT / '2').glob('*.pdf')
+    with pymupdf.open(stream=pdf_bytes, filetype='pdf') as pdf:
+        pdf.set_metadata({'title':'Replaced file with the same text'})
+        path.write_bytes(pdf.tobytes())
+    response = client.get(chunk['pdf_file_url'], headers={'Range':'bytes=0-4'})
+    assert response.status_code == 409 and response.json()['detail']['code'] == 'PDF_SOURCE_CHANGED'
+    record = client.get('/api/v1/evidence/' + chunk['evidence_id']).json()
+    assert record['pdf_file_url'] is None and record['quote'] == chunk['quote']
+    assert client.get('/api/v1/papers/2/documents').json()[0]['pdf_file_url'] is None
+    path.write_bytes(pdf_bytes)
+    partial = client.get(chunk['pdf_file_url'], headers={'Range':'bytes=0-4'})
+    assert partial.status_code == 206 and partial.content == b'%PDF-'
+
+
+def test_repeat_upload_keeps_document_and_evidence_ids(client, pdf_bytes, monkeypatch):
     first = upload(client, pdf_bytes)
     task = client.get('/api/v1/tasks/' + first.json()['task_id']).json()
     document_id = task['result_id']
     before = client.get(f'/api/v1/documents/{document_id}/chunks').json()['items']
+    parser = uploads.parse_pdf
+    calls = []
+
+    def parse(path):
+        calls.append(path)
+        return parser(path)
+
+    monkeypatch.setattr(uploads, 'parse_pdf', parse)
     second = upload(client, pdf_bytes, name='renamed.pdf')
     repeated = client.get('/api/v1/tasks/' + second.json()['task_id']).json()
     assert repeated['result_id'] == document_id
     assert repeated['status'] == 'succeeded'
+    assert calls == []
     assert len(client.get('/api/v1/papers/2/documents').json()) == 1
     assert client.get(f'/api/v1/documents/{document_id}/chunks').json()['items'] == before
     # 同一 PDF 绑定到另一篇论文时，保持归属隔离。
     other = upload(client, pdf_bytes, paper_id=3)
     other_task = client.get('/api/v1/tasks/' + other.json()['task_id']).json()
     assert other_task['result_id'] != document_id
+    assert len(calls) == 1
 
 
-def test_changed_content_creates_separate_source(client, pdf_bytes):
+@pytest.mark.parametrize('change_text', [True, False])
+def test_changed_pdf_creates_separate_source(client, pdf_bytes, change_text):
     upload(client, pdf_bytes)
     with pymupdf.open(stream=pdf_bytes, filetype='pdf') as pdf:
-        pdf[0].insert_text((72, 100), 'Updated content.')
+        if change_text:
+            pdf[0].insert_text((72, 100), 'Updated content.')
+        else:
+            pdf.set_metadata({'title': 'Updated PDF metadata'})
         changed = pdf.tobytes()
     upload(client, changed)
     records = client.get('/api/v1/papers/2/documents').json()
     assert len(records) == 2
-    assert len({r['content_sha256'] for r in records}) == 2
+    assert len({r['content_sha256'] for r in records}) == (2 if change_text else 1)
 
 
 @pytest.mark.parametrize('content,name,confirmed,status', [

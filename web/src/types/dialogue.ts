@@ -1,3 +1,6 @@
+import type {MemorySnapshot} from './memory'
+import type {SopTemplate} from './sop'
+
 export interface DialogueEvidence {
   evidence_id: string
   paper_id: number
@@ -21,6 +24,7 @@ export interface DialogueRun {
     evidence?: Record<string, DialogueEvidence>
     paper_ids?: number[]
     report_id?: string
+    coverage_id?: string
     draft_id?: string
     stop_reason?: string
     message?: string
@@ -31,6 +35,11 @@ export interface DialogueRun {
   steps: string[]
   calls_used: number
   can_resume: boolean
+  personal_memory?: MemorySnapshot | null
+  memory_operations?: string[]
+  lab_memory?: MemorySnapshot | null
+  lab_memory_operations?: string[]
+  sop?: (SopTemplate & {preview: boolean; sha256: string}) | null
   budget: {max_calls: number}
 }
 

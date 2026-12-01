@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import {createRenderer,defineComponent,h,nextTick} from 'vue'
+import {createRenderer,defineComponent,h,nextTick,ref} from 'vue'
 import {createPinia} from 'pinia'
 import {createRouter,createMemoryHistory} from 'vue-router'
 import Body from '../src/components/ReviewReportBody.vue'
@@ -23,7 +23,8 @@ const draft={title:'Citation check',background:[{claim:'结论',evidence_refs:[c
 const review={id:'test',paper_ids:[28,29],topic:'test',draft,citation_index:{[citation.ref_id]:citation,[other.ref_id]:other},matrix:[{paper_id:28,title:'First paper'},{paper_id:29,title:'Second paper'}]}
 const root=node('root'),pinia=createPinia(),router=createRouter({history:createMemoryHistory(),routes:[{path:'/:pathMatch(.*)*',component:Tag}]})
 await router.push('/reviews')
-const app=renderer.createApp({setup:()=>()=>h('main',[h(Body,{draft,review}),h(Drawer)])})
+const displayed=ref(review)
+const app=renderer.createApp({setup:()=>()=>h('main',[h(Body,{draft,review:displayed.value}),h(Drawer)])})
 app.use(pinia).use(router)
 for(const name of ['ElDrawer','ElTag','ElButton','ElSkeleton','ElInputNumber'])app.component(name,Tag)
 let calls=0,fail=false,changed=false,pdfAvailable=true,pageUnknown=false
@@ -76,5 +77,28 @@ assert.equal(text(walk(root).find(n=>n.tag==='blockquote')),quote)
 fail=false;await store.open('P28:E689');await flush()
 assert.equal(store.citation,null)
 assert.equal(walk(root).filter(n=>n.tag==='blockquote').length,0)
+
+const shareId='lab_review_'+'a'.repeat(32)
+displayed.value={...review,id:shareId,lab_share:{author:'member',shared_at:1}}
+let checked=0,revoked=false
+api.sharedReviewEvidence=async (id,refId)=>{
+ assert.equal(id,shareId);assert.equal(refId,citation.ref_id)
+ checked++
+ if(revoked)throw Error('实验室综述已撤回或不可访问。')
+ return {...current,pdf_file_url:`/api/v1/reviews/${id}/evidence/${refId}/pdf`}
+}
+const generalCalls=calls
+await flush()
+buttons=walk(root).filter(n=>n.tag==='button')
+buttons[0].props.onClick();await flush()
+assert.match(frame().props.src,/\/reviews\/lab_review_.*\/evidence\/P28:E689\/pdf#page=6&toolbar=1$/)
+revoked=true
+buttons[0].props.onClick();await flush()
+assert.match(text(root),/实验室综述已撤回/)
+assert.equal(store.citation,null)
+assert.equal(frame(),undefined)
+await store.retry();await flush()
+assert.equal(checked,3)
+assert.equal(calls,generalCalls)
 app.unmount()
 console.log('PASS citation click opens the exact PDF/page, page controls and reopening reset, missing PDF fallback, full quotes and frozen history')

@@ -1,14 +1,13 @@
 """查找并下载已收藏论文的开放获取 PDF，随后复用全文解析流程。"""
-import hashlib
 import logging
 import os
-import shutil
 import sqlite3
 from uuid import uuid4
 from urllib.parse import urlsplit, urldefrag
 
 import pymupdf
 import requests
+from api.lab_dispatch import submit as dispatch_task
 from fastapi import APIRouter, BackgroundTasks, HTTPException
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -32,7 +31,7 @@ logger = logging.getLogger(__name__)
 def acquire_fulltext(task_id, paper_id, doi, openalex_id, title='', authors=None, source_url='', settings=None):
     from agent.dialogue_budget import ACTIVE
     budget = ACTIVE.get()
-    staging = uploads.UPLOAD_ROOT / '.staging' / f'{uuid4().hex}.pdf'
+    staging = uploads.upload_root() / '.staging' / f'{uuid4().hex}.pdf'
     source_results = []
     attempted_urls, download_attempts = set(), []
 
@@ -145,15 +144,10 @@ def acquire_fulltext(task_id, paper_id, doi, openalex_id, title='', authors=None
             if any(isinstance(exc, requests.RequestException) for exc in lookup_errors):
                 raise FulltextError('FULLTEXT_LOOKUP_FAILED', '已尝试 OpenAlex、DOI 原站和 arXiv；部分服务请求失败，未取得可用 PDF，请检查网络后重试。')
             raise FulltextError('NO_OPEN_PDF', 'OpenAlex、DOI 原站和 arXiv 均未找到可确认匹配的开放 PDF，请手动上传。')
-        digest = hashlib.sha256(staging.read_bytes()).hexdigest()
-        target = uploads.UPLOAD_ROOT / str(paper_id) / f'{digest}.pdf'
-        target.parent.mkdir(parents=True, exist_ok=True)
-        # 先保留下载文件；即使扫描版无法提取文字，用户仍能在本地找到 PDF。
-        if not target.exists():
-            shutil.copyfile(staging, target)
-        update_task(task_id, progress=15, stage='PDF 已下载到本地，正在解析全文',
+        digest = uploads.file_digest(staging)
+        update_task(task_id, progress=15, stage='PDF 已下载，正在检查是否需要解析',
                     downloaded=True, download_source_url=final_url, download_provider=provider)
-        uploads.process_pdf(task_id, paper_id, staging, digest)
+        uploads.process_pdf(task_id, paper_id, staging, digest, retain_download=True)
     except Exception as exc:
         code = exc.code if isinstance(exc, FulltextError) else (
             'FULLTEXT_LOOKUP_FAILED' if isinstance(exc, requests.RequestException) else 'FULLTEXT_FETCH_FAILED')
@@ -187,7 +181,7 @@ def fetch_fulltext(paper_id: int, background_tasks: BackgroundTasks):
                            metadata={'download_timeout':settings['total_timeout']})
         if not task.get('_reused'):
             update_task(task['id'], stage='等待查找开放获取 PDF')
-            background_tasks.add_task(acquire_fulltext, task['id'], paper_id, doi, openalex_id, title, authors, source_url, settings)
+            dispatch_task(background_tasks, acquire_fulltext, task['id'], paper_id, doi, openalex_id, title, authors, source_url, settings)
         return {'task_id': task['id'], 'reused':bool(task.get('_reused'))}
     except ValueError as exc:
         raise HTTPException(422, detail=str(exc)) from None

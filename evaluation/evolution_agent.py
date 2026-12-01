@@ -205,6 +205,7 @@ class EvolutionSession:
             with analysis_llm(runtime_snapshot=actual) as model:
                 structured = model.with_structured_output(schema, method=method, strict=True if method=='json_schema' else None, include_raw=True)
                 self.store.check_deadline(self.id, self.token)
+                permission_check(self.spec.dataset_artifact_id, self.dataset)
                 self.store.mark_started(self.id, self.token, item_id, actual.id)
                 completed['invoke_started'] = True
                 result = structured.invoke([('system', system), ('human', json.dumps(body, ensure_ascii=False))])

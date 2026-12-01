@@ -1,7 +1,8 @@
 
 import re
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from models import Paper
@@ -24,7 +25,7 @@ def normalize_doi(value: str | None) -> str | None:
     val = re.sub(
         r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)",
         "",
-        value,
+        val,
         flags=re.I,
     )
 
@@ -105,36 +106,23 @@ class PaperRepository:
                 "论文至少需要 DOI 或 OpenAlex ID"
             )
 
-        # 2. 分别通过 DOI 和 OpenAlex ID 查询
-        by_doi = (
-            session.scalar(
-                select(PaperRecord).where(
-                    PaperRecord.doi == doi
-                )
-            )
-            if doi else None
-        )
-
-        by_openalex = (
-            session.scalar(
-                select(PaperRecord).where(
-                    PaperRecord.openalex_id == openalex_id
-                )
-            )
-            if openalex_id else None
-        )
-
-        # 3. 两个标识符不能命中不同论文
-        if (
-            by_doi
-            and by_openalex
-            and by_doi.id != by_openalex.id
-        ):
+        conditions = []
+        if doi:
+            conditions.append(PaperRecord.doi == doi)
+        if openalex_id:
+            conditions.append(PaperRecord.openalex_id == openalex_id)
+        # Lock matches before reading their current identifiers. An import waiting
+        # on a concurrent update must validate against the just-committed values.
+        matches = session.scalars(
+            select(PaperRecord).where(or_(*conditions)).order_by(PaperRecord.id)
+            .with_for_update().execution_options(populate_existing=True)
+        ).all()
+        if len(matches) > 1:
             raise IdentityConflictError(
                 "DOI 和 OpenAlex ID 命中不同论文"
             )
 
-        row = by_doi or by_openalex
+        row = matches[0] if matches else None
 
         created = row is None
 
@@ -284,11 +272,17 @@ class PaperRepository:
             paper: Paper,
     ) -> int | tuple[int, bool]:
         """保存论文，返回：论文编号、是否新增。"""
+        try:
+            with self.SessionLocal.begin() as session:
+                return self._save(session, paper, with_status=True)
+        except IntegrityError as exc:
+            driver = exc.orig
+            sqlstate = getattr(driver, 'sqlstate', None) or getattr(driver, 'pgcode', None)
+            if sqlstate != '23505':
+                raise
+        # A competing transaction may have registered the same DOI/OpenAlex ID.
+        # Reread both identifiers so conflicting identities are still rejected.
         with self.SessionLocal.begin() as session:
-            return self._save(
-                session,
-                paper,
-                with_status=True,
-            )
+            return self._save(session, paper, with_status=True)
 
 

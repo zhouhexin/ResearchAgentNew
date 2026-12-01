@@ -5,6 +5,7 @@ import logging
 import sqlite3
 from uuid import uuid4
 
+from api.lab_dispatch import submit as dispatch_task
 from fastapi import APIRouter, BackgroundTasks, HTTPException
 from openai import APIConnectionError, APIStatusError, APITimeoutError
 from pydantic import BaseModel, ConfigDict, Field
@@ -239,7 +240,7 @@ def start_search(plan_id: str, body: SearchRequest, background_tasks: Background
             db.execute('INSERT INTO tasks VALUES (?,?)', (task_id, json.dumps(task, ensure_ascii=False)))
             db.execute('INSERT OR REPLACE INTO research_search_runs VALUES (?,?,?,?,?)',
                        (run['id'], plan_id, saved['revision'], fingerprint, json.dumps(run, ensure_ascii=False)))
-        background_tasks.add_task(run_search, task_id, run, settings)
+        dispatch_task(background_tasks, run_search, task_id, run, settings)
         return {'task_id': task_id, 'run_id': run['id'], 'reused': False}
     except RuntimeUnavailable as exc:
         raise runtime_bindings.unavailable(exc) from None

@@ -14,6 +14,9 @@ from storage.database import make_db
 ROOT = Path(__file__).resolve().parents[1]
 load_dotenv(ROOT / ".env")
 
+from storage import lab
+from api import lab_auth, lab_memory, lab_evaluation, lab_sops
+
 from api.papers import router as papers_router
 from api.documents import router as documents_router
 from api.uploads import router as uploads_router
@@ -45,7 +48,14 @@ from agent.llm_runtime import model_http_backend, model_name
 
 @asynccontextmanager
 async def lifespan(app):
-    recover_interrupted_tasks()
+    if lab.enabled():
+        from sqlalchemy.engine import make_url
+        lab.origin()
+        if make_url(os.environ['DATABASE_URL']).get_backend_name() != 'postgresql':
+            raise ValueError('实验室模式需要 PostgreSQL。')
+        lab.verify_restore_configuration()
+    else:
+        recover_interrupted_tasks()
     yield
 
 app = FastAPI(
@@ -54,6 +64,11 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+app.middleware("http")(lab_auth.boundary)
+app.include_router(lab_auth.router)
+app.include_router(lab_memory.router)
+app.include_router(lab_evaluation.router)
+app.include_router(lab_sops.router)
 app.include_router(papers_router)
 app.include_router(documents_router)
 app.include_router(uploads_router)

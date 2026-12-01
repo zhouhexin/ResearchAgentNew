@@ -16,6 +16,9 @@ class RuntimeStorageUnavailable(RuntimeUnavailable):
 
 
 def enabled():
+    from storage import lab
+    if lab.enabled():
+        return True
     value = os.getenv('ANALYSIS_RUNTIME_PINNING', 'false').lower().strip()
     if value not in {'true', 'false'}:
         raise ValueError('ANALYSIS_RUNTIME_PINNING 必须为 true 或 false。')

@@ -7,6 +7,7 @@ import os
 import sqlite3
 from uuid import uuid4
 
+from api.lab_dispatch import submit as dispatch_task
 from fastapi import APIRouter, BackgroundTasks, HTTPException
 from openai import APIConnectionError, APIStatusError, APITimeoutError
 from pydantic import BaseModel, ConfigDict, Field
@@ -161,7 +162,7 @@ def start_planning(body: PlanRequest, background_tasks: BackgroundTasks):
                                      'read_timeout': settings['timeout'], **runtime_bindings.metadata(bundle, 'planning'),
                                      **({'resumed_from_task_id': previous['id']} if previous else {})})
         if not task.get('_reused'):
-            background_tasks.add_task(run_planning, task['id'], goal, settings, today)
+            dispatch_task(background_tasks, run_planning, task['id'], goal, settings, today)
         return {'task_id': task['id'], 'reused': bool(task.get('_reused'))}
     except RuntimeUnavailable as exc:
         raise runtime_bindings.unavailable(exc) from None

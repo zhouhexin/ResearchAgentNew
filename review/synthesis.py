@@ -488,9 +488,11 @@ def synthesize_review(llm, papers: list[ReviewPaper], method='json_schema', topi
 def render_review_md(
     draft: ReviewDraft,
     papers: list[ReviewPaper],
+    *,
+    citation_index=None,
 ) -> str:
     """友好文献编号、可跳转脚注及冻结分析中的完整引句。"""
-    index = build_citation_index(draft, papers)
+    index = build_citation_index(draft, papers) if citation_index is None else citation_index
 
     def literal(value):
         # 原文作为文字呈现，避免 PDF 中的 Markdown/HTML 被解释为链接或脚注。

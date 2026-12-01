@@ -13,7 +13,8 @@ await build({
       import {createMemoryHistory, createRouter} from 'vue-router'
       import AgentView from './src/views/AgentView.vue'
       import {api} from './src/api/index.ts'
-      export {createRenderer, h, nextTick, createPinia, createMemoryHistory, createRouter, AgentView, api}
+      import {session} from './src/api/session.ts'
+      export {createRenderer, h, nextTick, createPinia, createMemoryHistory, createRouter, AgentView, api, session}
     `,
   },
   outfile:'test-results/dialogue.mjs', bundle:true, platform:'node', format:'esm',
@@ -28,7 +29,7 @@ await build({
     })
   }}],
 })
-const {createRenderer, h, nextTick, createPinia, createMemoryHistory, createRouter, AgentView, api} =
+const {createRenderer, h, nextTick, createPinia, createMemoryHistory, createRouter, AgentView, api, session} =
   await import(path.resolve('test-results/dialogue.mjs'))
 
 globalThis.Document = class Document {}
@@ -64,9 +65,13 @@ const renderer = createRenderer({
 })
 let snapshots
 const replies = []
+const memoryChoices = []
 const source = {evidence_id:'P2:E5',paper_id:2,paper_title:'A Method',page_number:4,document_id:8,start_char:10,end_char:26,text:'The full source.'}
-api.startDialogue = async (message, requestId) => {
+let sopSelection
+api.startDialogue = async (message, requestId, useMemory, useLabMemory, sop) => {
   assert.ok(requestId)
+  memoryChoices.push([useMemory,useLabMemory])
+  sopSelection = sop
   snapshots = {id:'dialogue-one',status:'waiting',stage:'等待你的回复',messages:[
     {role:'user',text:message},{role:'assistant',text:'是否同意补搜？'}],
     pending:{id:'confirm-id',kind:'external',question:'是否同意补搜？'},budget:{max_calls:100},calls_used:4}
@@ -87,7 +92,7 @@ api.replyDialogue = async (id,body) => {
 async function mount(location) {
   const root=node('root')
   const router=createRouter({history:createMemoryHistory(),routes:[{path:'/agent',component:AgentView},
-    ...['/reviews','/settings','/tasks'].map(path=>({path,component:{render:()=>null}}))]})
+    ...['/reviews','/settings','/tasks','/memory','/sops'].map(path=>({path,component:{render:()=>null}}))]})
   const app=renderer.createApp({render:()=>h(AgentView)})
   app.use(createPinia()).use(router)
   app.component('ElButton',{props:['loading'],setup:(_,ctx)=>()=>h('button',ctx.attrs,ctx.slots.default?.())})
@@ -122,5 +127,52 @@ await view.router.push('/agent?runId=dialogue-one&planId=research-plan')
 await flush()
 assert.match(text(view.root),/手动计划工具/)
 assert.equal(find(view.root,'a','返回科研对话').props.href,'/agent?runId=dialogue-one')
+view.close()
+
+session.enabled = true
+session.user = {id:'member',username:'tester',role:'member'}
+view = await mount('/agent')
+assert.equal(find(view.root,'a','管理').props.href,'/memory')
+const checkbox = find(view.root,'input')
+const labCheckbox = walk(view.root).find(value => value.props.id === 'use-lab-memory')
+assert.equal(checkbox.checked, false)
+assert.equal(labCheckbox.checked, false)
+checkbox.checked = true
+checkbox.listeners.change({target:checkbox})
+const labField = find(view.root,'textarea')
+labField.value = '继续比较文献库中的论文。'
+labField.listeners.input({target:labField})
+await flush()
+find(view.root,'form').props.onSubmit({preventDefault(){}})
+await flush()
+assert.deepEqual(memoryChoices,[[false,false],[true,false]])
+view.close()
+
+view = await mount('/agent')
+const labOnly = walk(view.root).find(value => value.props.id === 'use-lab-memory')
+labOnly.checked = true
+labOnly.listeners.change({target:labOnly})
+const publicField = find(view.root,'textarea')
+publicField.value = '核对深度估计的实验条件。'
+publicField.listeners.input({target:publicField})
+await flush()
+find(view.root,'form').props.onSubmit({preventDefault(){}})
+await flush()
+assert.deepEqual(memoryChoices.at(-1),[false,true])
+view.close()
+
+view = await mount('/agent?sop=builtin_compare&revision=1&preview=1')
+assert.match(text(view.root),/候选试跑/)
+assert.equal(walk(view.root).find(value => value.props.id === 'use-lab-memory'),undefined)
+const selection = find(view.root,'input')
+selection.value = 'P23，P24'
+selection.listeners.input({target:selection})
+const query = find(view.root,'textarea')
+query.value = '比较两个方法的实验条件。'
+query.listeners.input({target:query})
+await flush()
+find(view.root,'form').props.onSubmit({preventDefault(){}})
+await flush()
+assert.deepEqual(sopSelection,{id:'builtin_compare',revision:1,preview:true,paper_ids:[23,24]})
 view.close()
 process.stdout.write('科研对话交互通过\n')

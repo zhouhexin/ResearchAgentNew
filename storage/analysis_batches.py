@@ -16,22 +16,24 @@ class AnalysisBatchStore:
 
     @contextmanager
     def connection(self):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        db = sqlite3.connect(self.path, timeout=10)
-        try:
-            db.execute('''CREATE TABLE IF NOT EXISTS analysis_batch_runs (
-                run_key TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, created_at TEXT NOT NULL, plan TEXT NOT NULL)''')
-            db.execute('''CREATE TABLE IF NOT EXISTS analysis_batches (
-                run_key TEXT NOT NULL, batch_index INTEGER NOT NULL, status TEXT NOT NULL,
-                attempts INTEGER NOT NULL DEFAULT 0, payload TEXT, error_code TEXT, updated_at TEXT NOT NULL,
-                PRIMARY KEY(run_key,batch_index))''')
-            db.execute('''CREATE TABLE IF NOT EXISTS analysis_batch_feedback (
-                run_key TEXT NOT NULL,batch_index INTEGER NOT NULL,feedback TEXT NOT NULL,
-                PRIMARY KEY(run_key,batch_index))''')
-            with db:
-                yield db
-        finally:
-            db.close()
+        from api.lab_dispatch import fence
+        with fence():
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            db = sqlite3.connect(self.path, timeout=10)
+            try:
+                db.execute('''CREATE TABLE IF NOT EXISTS analysis_batch_runs (
+                    run_key TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, created_at TEXT NOT NULL, plan TEXT NOT NULL)''')
+                db.execute('''CREATE TABLE IF NOT EXISTS analysis_batches (
+                    run_key TEXT NOT NULL, batch_index INTEGER NOT NULL, status TEXT NOT NULL,
+                    attempts INTEGER NOT NULL DEFAULT 0, payload TEXT, error_code TEXT, updated_at TEXT NOT NULL,
+                    PRIMARY KEY(run_key,batch_index))''')
+                db.execute('''CREATE TABLE IF NOT EXISTS analysis_batch_feedback (
+                    run_key TEXT NOT NULL,batch_index INTEGER NOT NULL,feedback TEXT NOT NULL,
+                    PRIMARY KEY(run_key,batch_index))''')
+                with db:
+                    yield db
+            finally:
+                db.close()
 
     def latest_run(self, fingerprint):
         with self.connection() as db:

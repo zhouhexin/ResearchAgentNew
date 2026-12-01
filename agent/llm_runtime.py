@@ -81,6 +81,8 @@ def analysis_llm(*, read_timeout=None, retries=None, trust_env=None, http_backen
             raise RuntimeUnavailable('对话任务的子调用缺少固定运行快照。')
         yield BudgetedModel(budget, runtime_snapshot)
         return
+    from api.lab_dispatch import account_model, fixed_runtime, remaining
+    runtime_snapshot = runtime_snapshot or fixed_runtime()
     if runtime_snapshot is not None:
         from agent.runtime_snapshot import resolve_runtime
         snapshot, api_key = resolve_runtime(runtime_snapshot)
@@ -105,14 +107,18 @@ def analysis_llm(*, read_timeout=None, retries=None, trust_env=None, http_backen
         raise ValueError("超时必须为正数，重试次数不能为负数")
     if max_output_tokens is not None and (isinstance(max_output_tokens, bool) or not isinstance(max_output_tokens, int) or max_output_tokens < 1):
         raise ValueError('输出 Token 上限必须为正整数')
+    available = remaining()
+    if available is not None:
+        read_timeout, retries = min(read_timeout, available), 0
     if provider == 'codex':
         from agent.codex_model import CodexModel, configured_codex_model
         if runtime_snapshot is not None:
-            yield CodexModel(timeout=read_timeout, trust_env=trust_env, model=snapshot.model,
+            llm = CodexModel(timeout=read_timeout, trust_env=trust_env, model=snapshot.model,
                              executable=snapshot.codex_executable, system_proxy=snapshot.codex_system_proxy,
                              runtime_validator=lambda: resolve_runtime(snapshot))
         else:
-            yield CodexModel(timeout=read_timeout, trust_env=trust_env, model=configured_codex_model())
+            llm = CodexModel(timeout=read_timeout, trust_env=trust_env, model=configured_codex_model())
+        yield account_model(llm, provider, llm.model)
         return
     if not model or not api_key:
         raise ValueError('请在 .env 中配置 LLM_MODEL 和 LLM_API_KEY')
@@ -157,7 +163,7 @@ def analysis_llm(*, read_timeout=None, retries=None, trust_env=None, http_backen
             **options,
         )
         try:
-            yield llm
+            yield account_model(llm, provider, model)
         except APIConnectionError as exc:
             exc.model_network_trace = dict(network_trace)
             raise

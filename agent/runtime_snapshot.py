@@ -23,6 +23,10 @@ class RuntimeUnavailable(ValueError):
     code = 'RUNTIME_SNAPSHOT_UNAVAILABLE'
 
 
+class RuntimeCodeChanged(RuntimeUnavailable):
+    reason = 'code_changed'
+
+
 def canonical(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
 
@@ -173,14 +177,25 @@ def resolve_runtime(snapshot):
     return snapshot,None
 
 
+CODE_SCOPE = 'backend-runtime-v2'
+
+
+def runtime_source(name):
+    path = Path(name)
+    return (path.parts[0] not in {'docs', 'test', 'tests', 'web', '.github'}
+            and name not in {'README.md', 'AGENTS.md'})
+
+
 def code_manifest(root=ROOT):
-    """只散列 Git 管理的代码/文档和未忽略新增文件，不读取 .env 或运行数据。"""
+    """冻结后端运行文件；Git 提交与工作树状态仍用于追溯。"""
     def git(*args):
         return subprocess.check_output(['git','-C',str(root),*args],stderr=subprocess.DEVNULL)
     head = git('rev-parse','HEAD').decode().strip()
     files = git('ls-files','--cached','--others','--exclude-standard','-z').decode().split('\0')
     hashes = {}
     for name in sorted(set(filter(None,files))):
+        if not runtime_source(name):
+            continue
         path = root/name
         if path.suffix.lower() not in {'.py','.ts','.vue','.json','.md','.txt','.toml','.yml','.yaml',
                                        '.css','.html','.js','.mjs','.sh','.sql','.lock','.ini','.cfg'}:
@@ -190,13 +205,23 @@ def code_manifest(root=ROOT):
         if path.is_symlink():
             raise RuntimeUnavailable('代码清单不能依赖符号链接，请使用可保留的普通 artifact。')
         hashes[name] = sha256(path.read_bytes()).hexdigest() if path.is_file() else 'deleted'
-    return {'git_sha':head,'dirty':bool(git('status','--porcelain')), 'files':hashes,
+    return {'git_sha':head,'dirty':bool(git('status','--porcelain')), 'scope':CODE_SCOPE, 'files':hashes,
             'content_fingerprint':fingerprint(hashes)}
 
 
 def assert_code_available(manifest,root=ROOT):
-    if code_manifest(root)['content_fingerprint']!=manifest['content_fingerprint']:
-        raise RuntimeUnavailable('运行代码已改变，需使用原 artifact 或显式建立新版本。')
+    expected = manifest['content_fingerprint']
+    if 'scope' not in manifest:
+        # Older version artifacts retain the full file map, so their runtime subset
+        # can be compared without changing the stored version or its identity.
+        files = manifest.get('files')
+        if not isinstance(files, dict) or fingerprint(files) != expected:
+            raise RuntimeCodeChanged('旧版本的代码清单无法核验。')
+        expected = fingerprint({name:digest for name, digest in files.items() if runtime_source(name)})
+    elif manifest['scope'] != CODE_SCOPE:
+        raise RuntimeCodeChanged('原版本的运行文件规则不可用。')
+    if code_manifest(root)['content_fingerprint'] != expected:
+        raise RuntimeCodeChanged('运行代码已改变。请使用原代码续跑，或用当前版本新建任务。')
 
 
 def safe_manifest(value):

@@ -200,6 +200,28 @@ def test_code_or_dependency_change_rejects_recovery(version, monkeypatch):
         value.assert_available(root=root)
 
 
+def test_runtime_code_scope_ignores_docs_tests_and_frontend_but_checks_legacy_versions(version):
+    from hashlib import sha256
+    from agent.runtime_snapshot import assert_code_available, code_manifest, fingerprint
+
+    root, captured = version
+    readme = root / 'README.md'
+    runtime = json.loads(captured.code_json)
+    legacy = {'files':{**runtime['files'], 'README.md':sha256(b'Before').hexdigest()}}
+    legacy['content_fingerprint'] = fingerprint(legacy['files'])
+    for name in ('README.md', 'docs/guide.md', 'test/test_sample.py', 'web/src/demo.ts'):
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('Editorial update')
+    assert readme.exists()
+    assert code_manifest(root)['content_fingerprint'] == runtime['content_fingerprint']
+    captured.assert_available(root=root)
+    assert_code_available(legacy, root)
+    (root / 'main.py').write_text('print(3)\n')
+    with pytest.raises(RuntimeUnavailable, match='运行代码'):
+        assert_code_available(legacy, root)
+
+
 def test_batch_retry_factory_ignores_changed_defaults_and_restores_from_registry(version, http_mock, monkeypatch, tmp_path):
     root, value = version
     snapshot = capture_runtime(read_timeout=13, trust_env=False)

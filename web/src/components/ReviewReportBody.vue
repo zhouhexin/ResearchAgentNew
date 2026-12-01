@@ -14,10 +14,10 @@ const references=computed(()=>props.review?.paper_ids.map((id,i)=>({number:i+1,.
   <div v-for="(point,j) in draft[key as keyof typeof reviewSections]" :key="j" class="review-point">
    <h3 v-if="point.heading?.trim()">{{point.heading}}</h3>
    <p class="review-claim">{{point.claim}}</p>
-   <div class="citation-row"><EvidenceCitation v-for="refId in point.evidence_refs" :key="refId" :ref-id="refId" :citation="review?.citation_index?.[refId]"/></div>
+   <div class="citation-row"><EvidenceCitation v-for="refId in point.evidence_refs" :key="refId" :ref-id="refId" :citation="review?.citation_index?.[refId]" :shared-review-id="review?.lab_share ? review.id : undefined"/></div>
    <div v-for="(paragraph,k) in point.paragraphs||[]" :key="k" class="review-explanation">
     <p>{{paragraph.text}}</p>
-    <div class="citation-row"><EvidenceCitation v-for="refId in paragraph.evidence_refs" :key="refId" :ref-id="refId" :citation="review?.citation_index?.[refId]"/></div>
+    <div class="citation-row"><EvidenceCitation v-for="refId in paragraph.evidence_refs" :key="refId" :ref-id="refId" :citation="review?.citation_index?.[refId]" :shared-review-id="review?.lab_share ? review.id : undefined"/></div>
    </div>
   </div>
  </section>

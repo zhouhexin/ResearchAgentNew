@@ -6,6 +6,7 @@ from uuid import uuid4
 from sqlalchemy import select
 
 from api.tasks import connection, now
+from api.lab_library import load_shared, shared_dependencies, unavailable_shared
 from storage.db_models import DocumentChunkRecord, PaperDocumentRecord
 
 
@@ -16,6 +17,30 @@ def initialize(db):
     db.execute('CREATE INDEX IF NOT EXISTS analyses_paper ON analyses(paper_id, created_at)')
 
 
+def initialize_archive(db):
+    db.execute('''CREATE TABLE IF NOT EXISTS archived_analyses (
+        id TEXT PRIMARY KEY, paper_id INTEGER NOT NULL, created_at TEXT NOT NULL,
+        payload TEXT NOT NULL, missing_evidence TEXT NOT NULL)''')
+    db.execute('CREATE INDEX IF NOT EXISTS archived_analyses_paper ON archived_analyses(paper_id, created_at)')
+
+
+def load_archived_analyses(*, paper_id=None, analysis_id=None):
+    from storage.lab import enabled
+    if not enabled():
+        return []
+    with connection() as db:
+        initialize_archive(db)
+        query = 'SELECT payload, missing_evidence FROM archived_analyses'
+        params = ()
+        if analysis_id is not None:
+            query, params = query + ' WHERE id = ?', (analysis_id,)
+        elif paper_id is not None:
+            query, params = query + ' WHERE paper_id = ?', (paper_id,)
+        return [dict(json.loads(raw), is_current=False,
+                     legacy_archive={'reason':'evidence_missing', 'missing_evidence_ids':json.loads(missing)})
+                for raw, missing in db.execute(query, params)]
+
+
 def load_results(paper_id=None):
     with connection() as db:
         initialize(db)
@@ -23,14 +48,38 @@ def load_results(paper_id=None):
             rows = db.execute('SELECT payload FROM analyses ORDER BY created_at DESC, id DESC').fetchall()
         else:
             rows = db.execute('SELECT payload FROM analyses WHERE paper_id=? ORDER BY created_at DESC, id DESC', (paper_id,)).fetchall()
-    return [json.loads(row[0]) for row in rows]
+    own = [json.loads(row[0]) for row in rows]
+    unavailable = unavailable_shared(key for value in own for key in shared_dependencies(value))
+    by_id = {value['id']:value for value in load_shared(paper_id=paper_id)}
+    by_id.update({value['id']:value for value in own if not shared_dependencies(value) & unavailable})
+    return sorted(by_id.values(), key=lambda value: (value['created_at'], value['id']), reverse=True)
 
 
 def load_result(analysis_id):
+    value = load_owned(analysis_id)
+    if value is not None:
+        return None if unavailable_shared(shared_dependencies(value)) else value
+    return next(iter(load_shared(analysis_id=analysis_id)), None)
+
+
+def load_owned(analysis_id):
     with connection() as db:
         initialize(db)
         row = db.execute('SELECT payload FROM analyses WHERE id=?', (analysis_id,)).fetchone()
-    return json.loads(row[0]) if row else None
+    if row:
+        return json.loads(row[0])
+    return None
+
+
+def add_sharing_controls(payloads):
+    from storage.lab import enabled
+    if not payloads or not enabled():
+        return payloads
+    with connection() as db:
+        initialize(db)
+        owned = {identifier for identifier, in db.execute('SELECT id FROM analyses')}
+    return [dict(value, can_manage_share=value['id'] in owned and not shared_dependencies(value))
+            for value in payloads]
 
 
 def complete_analysis(task_id, payload):

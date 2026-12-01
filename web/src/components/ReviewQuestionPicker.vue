@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import {computed,onBeforeUnmount,onMounted,ref,watch} from 'vue'
 import {api,mode} from '../api'
+import {session} from '../api/session'
 import {readStorage} from '../api/utils'
 import type {TaskInfo} from '../types/research'
 import {useTaskStore} from '../stores/tasks'
@@ -20,7 +21,7 @@ function matches(value:TaskInfo){
  return value.type==='review_questions'&&!!value.paper_ids&&!!value.analysis_ids&&
   JSON.stringify(value.paper_ids.map((id,i)=>[id,value.analysis_ids![i]]).sort((a,b)=>Number(a[0])-Number(b[0])))===selection.value
 }
-function persist(){
+function persist(){if(session.enabled)return
  try{localStorage.setItem(storageKey.value,JSON.stringify({task_id:taskId.value,topic:props.modelValue}))}catch{/* 私密浏览等场景仍可继续使用。 */}
 }
 async function recommend(){
@@ -37,7 +38,7 @@ async function recommend(){
 async function restore(){
  const current=++version;taskId.value='';error.value='';submitting.value=false
  if(mode()==='demo')return
- const cached=readStorage<{task_id?:string;topic?:string}|null>(storageKey.value,{})
+ const cached=session.enabled?null:readStorage<{task_id?:string;topic?:string}|null>(storageKey.value,{})
  const saved=cached&&typeof cached==='object'?cached:{}
  if(!props.modelValue&&typeof saved.topic==='string')emit('update:modelValue',saved.topic)
  const id=props.restoreTaskId||saved.task_id

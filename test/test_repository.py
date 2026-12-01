@@ -1,7 +1,12 @@
 
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+
 import pytest
+from sqlalchemy import event, select
 
 from models import Paper
+from storage.db_models import PaperRecord
 from storage.repository import (
     PaperRepository,
     IdentityConflictError,
@@ -14,6 +19,7 @@ def test_normalize_identifiers():
     assert normalize_doi(
         "https://doi.org/10.1234/ABC"
     ) == "10.1234/abc"
+    assert normalize_doi("  DOI: 10.1234/ABC  ") == "10.1234/abc"
 
     assert normalize_openalex_id(
         "W123"
@@ -74,6 +80,33 @@ def test_openalex_dedup(repo):
 
     assert repo.count() == 1
     assert repo.get_by_doi("10.2222/a") is not None
+
+
+def test_concurrent_identity_update_rechecks_locked_row(repo):
+    doi = '10.1234/a'
+    paper_id = repo.save(Paper(title='Paper A', doi=doi))
+    selecting = Event()
+
+    def observe_lock(_conn, _cursor, statement, _params, _context, _many):
+        if 'FOR UPDATE' in statement.upper():
+            selecting.set()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with repo.SessionLocal.begin() as winner:
+            row = winner.scalar(
+                select(PaperRecord).where(PaperRecord.id == paper_id).with_for_update()
+            )
+            row.openalex_id = 'https://openalex.org/W1'
+            winner.flush()
+            event.listen(repo.engine, 'before_cursor_execute', observe_lock)
+            competing = pool.submit(repo.save_with_status, Paper(title='Paper A', doi=doi, openalex_id='W2'))
+            assert selecting.wait(timeout=5)
+            with pytest.raises(TimeoutError):
+                competing.result(timeout=0.1)
+        with pytest.raises(IdentityConflictError):
+            competing.result(timeout=5)
+    assert repo.get_by_doi(doi).openalex_id == 'https://openalex.org/W1'
+    assert repo.count() == 1
 
 
 def test_batch_rollback(repo):

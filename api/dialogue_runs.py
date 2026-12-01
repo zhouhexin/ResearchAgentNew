@@ -6,17 +6,21 @@ from time import time
 from typing import Literal
 from uuid import uuid4
 
+from api.lab_dispatch import submit as dispatch_task
 from fastapi import APIRouter, BackgroundTasks, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from agent import dialogue_protocol as protocol
-from agent.dialogue_budget import ACTIVE, RunBudget
+from agent.dialogue_budget import ACTIVE, MEMORY_REFERENCES, RunBudget
 from agent.research_planner import ACTION_LABELS, ResearchPlan
-from agent.runtime_snapshot import RuntimeUnavailable
-from api import (coverage, dialogue_materials as materials, fulltext, papers, plan_reports,
+from agent.runtime_snapshot import RuntimeUnavailable, canonical
+from agent.sop_protocol import SopRun
+from api import (coverage, dialogue_materials as materials, fulltext, lab_memory, papers, plan_reports,
                  rereads, research_execution, research_plans, research_search, runtime_bindings, tasks)
+from api import lab_sops
 from api.schemas import PaperBatchRequest, PaperToSave
 from evaluation.evolution_agent import parse_response
+from storage import lab
 from storage.research_experiments import ExperimentStopped
 from tools.execution_config import scope as tool_scope
 
@@ -36,10 +40,31 @@ ALLOW_EXTERNAL = re.compile(
 EXPLICIT_PAPERS = re.compile(r'(?<![A-Za-z0-9])P([1-9][0-9]{0,9})(?![A-Za-z0-9])',re.I)
 
 
+def answer_materials(evidence):
+    ordered = []
+    papers_seen = set()
+    for row in evidence:
+        if row['paper_id'] not in papers_seen:
+            ordered.append(row)
+            papers_seen.add(row['paper_id'])
+    first = {row['evidence_id'] for row in ordered}
+    ordered.extend(row for row in evidence if row['evidence_id'] not in first)
+    chosen, size = [], 0
+    for row in ordered:
+        size += len(row['text'])
+        if size > 48000:
+            break
+        chosen.append(row)
+    return chosen
+
+
 class Submit(BaseModel):
     model_config = ConfigDict(extra='forbid',str_strip_whitespace=True)
     message: str = Field(min_length=2,max_length=4500)
     request_id: str | None = Field(default=None,pattern=r'^[A-Za-z0-9_-]{1,80}$')
+    use_personal_memory: bool = False
+    use_lab_memory: bool = False
+    sop: SopRun | None = None
 
 
 class Reply(BaseModel):
@@ -63,32 +88,63 @@ def read_task(identifier):
 
 def describe(value):
     run = value['dialogue']
+    fixed = value.get('sop')
+    definition = fixed['definition'] if fixed else {}
     can_resume = (value['status']=='failed' and not run.get('inflight')
                   and run['status'] in {'queued','running'})
+    def memory_operations(scope):
+        return list(dict.fromkeys(request['operation'] for request in value['model_requests']
+            if request.get(scope) and request['status'] == 'completed'))
     return {'id':value['id'],'status':'failed' if can_resume else run['status'],
             'stage':value['stage'],'messages':run['messages'],
             'pending':run.get('pending'),'result':run.get('result'),'error':value.get('error'),
             'plan_id':run.get('plan_id'),'execution_id':run.get('execution_id'),
             'steps':list(run['steps']), 'calls_used':len(value['model_requests']),
+            'personal_memory':value.get('personal_memory'),
+            'memory_operations':memory_operations('personal_memory'),
+            'lab_memory':value.get('lab_memory'),
+            'lab_memory_operations':memory_operations('lab_memory'),
+            'sop':{key:fixed[key] for key in ('id','revision','sha256','preview','definition')} if fixed else None,
             'can_resume':can_resume,
-            'budget':{'max_calls':CALLS,'active_seconds':SECONDS,'max_papers':PAPERS,'max_supplements':1}}
+            'budget':{'max_calls':definition.get('max_calls',CALLS),'active_seconds':definition.get('max_seconds',SECONDS),
+                      'max_papers':len(fixed['papers']) if fixed else PAPERS,'max_supplements':0 if fixed else 1}}
 
 
 @router.post('',status_code=202)
 def start(body:Submit, background_tasks:BackgroundTasks):
     try:
-        bundle = runtime_bindings.capture_bundle(runtime_bindings.OPERATIONS)
-        policy = 'local_only' if NO_EXTERNAL.search(body.message) else (
+        answer_release = None
+        if lab.enabled() and not (body.use_personal_memory or body.use_lab_memory or body.sop):
+            from evaluation.lab_release import choose
+            answer_release = choose(lab.actor(), body.request_id or uuid4().hex)
+        settings = {'answer_release':answer_release} if answer_release else {}
+        sop = None
+        if body.sop:
+            if body.use_personal_memory or body.use_lab_memory:
+                raise HTTPException(422,detail='SOP 按独立固定输入运行，请关闭记忆选项。')
+            mentioned = {int(key) for key in EXPLICIT_PAPERS.findall(body.message)}
+            if mentioned and mentioned != set(body.sop.paper_ids):
+                raise HTTPException(422,detail='请让问题中的论文编号与所选 SOP 论文一致。')
+            sop=lab_sops.freeze(body.sop)
+            if sop['skills']:
+                settings['answer_skills']=sop['skills']
+        bundle = runtime_bindings.capture_bundle(runtime_bindings.OPERATIONS, **settings)
+        policy = 'local_only' if sop or NO_EXTERNAL.search(body.message) else (
             'allowed' if ALLOW_EXTERNAL.search(body.message) else 'ask')
         run = {'status':'queued','messages':[{'role':'user','text':body.message}],
                'external':policy,'steps':{},'pending':None}
+        memory = lab_memory.freeze(body.message) if body.use_personal_memory else None
+        public_memory = lab_memory.freeze(body.message, public=True) if body.use_lab_memory else None
         task = tasks.create_task(task_type=TYPE,stage='等待理解需求',deduplicate=bool(body.request_id),
             dedup_key=body.request_id,dedup_finished=True,metadata={'research_goal':body.message,'dialogue':run,'model_requests':[],
+                                               'personal_memory':memory,'lab_memory':public_memory,'sop':sop,
                                                **runtime_bindings.metadata(bundle,'dialogue')})
-        if task['research_goal'] != body.message:
-            raise HTTPException(409,detail='提交编号已用于另一项需求。')
+        if (task['research_goal'] != body.message or bool(task.get('personal_memory')) != body.use_personal_memory
+                or bool(task.get('lab_memory')) != body.use_lab_memory
+                or sop_selection(task.get('sop')) != (body.sop.model_dump() if body.sop else None)):
+            raise HTTPException(409,detail='提交编号已用于另一项需求、记忆设置或 SOP 版本。')
         if not task.get('_reused') or task['status']=='queued':
-            background_tasks.add_task(worker,task['id'])
+            dispatch_task(background_tasks, worker,task['id'])
         return {'task_id':task['id']}
     except RuntimeUnavailable as exc:
         raise runtime_bindings.unavailable(exc) from None
@@ -99,6 +155,13 @@ def start(body:Submit, background_tasks:BackgroundTasks):
 @router.get('/{identifier}')
 def detail(identifier:str):
     return describe(read_task(identifier))
+
+
+def sop_selection(snapshot):
+    if not snapshot:
+        return None
+    return {**{key:snapshot[key] for key in ('id','revision','preview')},
+            'paper_ids':[row['paper_id'] for row in snapshot['papers']]}
 
 
 @router.post('/{identifier}/reply',status_code=202)
@@ -133,7 +196,7 @@ def reply(identifier:str, body:Reply, background_tasks:BackgroundTasks):
         run['status'] = 'queued'
         value.update(status='queued',error=None,stage='等待继续研究',updated_at=tasks.now())
         db.execute('UPDATE tasks SET payload=? WHERE id=?',(json.dumps(value,ensure_ascii=False),identifier))
-    background_tasks.add_task(worker,identifier)
+    dispatch_task(background_tasks, worker,identifier)
     return {'task_id':identifier}
 
 
@@ -142,16 +205,27 @@ class Run:
         self.id = task['id']
         self.state = task['dialogue']
         self.bundle = task['runtime_bindings']
-        self.state.setdefault('deadline',time()+SECONDS)
-        self.budget = RunBudget(self.id,self.state['deadline'],CALLS)
+        self.memory = task.get('personal_memory')
+        self.public_memory = task.get('lab_memory')
+        self.sop = task.get('sop')
+        definition = self.sop['definition'] if self.sop else {}
+        self.state.setdefault('deadline',time()+definition.get('max_seconds',SECONDS))
+        self.budget = RunBudget(self.id,self.state['deadline'],definition.get('max_calls',CALLS))
 
     def save(self, title, **changes):
         tasks.update_task(self.id, dialogue=self.state,stage=title,**changes)
+
+    def check_context(self):
+        if self.sop:
+            lab_sops.check_fixed(self.sop)
+        return {'personal_memory':lab_memory.prompt_context(self.memory),
+                'lab_memory':lab_memory.prompt_context(self.public_memory, public=True)}
 
     def once(self, name, title, action):
         if name in self.state['steps']:
             return self.state['steps'][name]
         self.budget.remaining()
+        self.check_context()
         self.state['inflight'] = name
         self.save(title)
         value = action()
@@ -181,6 +255,9 @@ class Run:
         self.save('等待你的回复')
 
     def complete(self, result, *, partial=False):
+        self.check_context()
+        if self.sop:
+            materials.verify_selection(self.sop['papers'])
         status = 'partial' if partial else 'succeeded'
         self.state.update(status=status,result=result,pending=None)
         artifacts = [{'kind':'dialogue_result','id':self.id,'relation':'output'}]
@@ -188,17 +265,36 @@ class Run:
             artifacts.append({'kind':'review','id':result['report_id'],'relation':'output'})
         if result.get('draft_id'):
             artifacts.append({'kind':'review_draft','id':result['draft_id'],'relation':'output'})
+        if result.get('coverage_id'):
+            artifacts.append({'kind':'coverage','id':result['coverage_id'],'relation':'output'})
         self.save('已交付部分结果' if partial else '研究已完成',status='failed' if partial else 'succeeded',
                   progress=100,error=None,result_id=result.get('report_id'),execution_artifacts=artifacts)
 
     def model(self, operation, body):
-        prompt, schema = protocol.CONTRACTS[operation]
+        context = self.check_context()
+        references = {}
+        if operation in {'dialogue', 'dialogue_answer'}:
+            supplied = {scope:notes for scope, notes in context.items() if notes}
+            body = {**body, **supplied}
+            for scope, snapshot in (('personal_memory', self.memory), ('lab_memory', self.public_memory)):
+                if scope in supplied:
+                    references[scope] = snapshot['entries']
+        _, schema = protocol.CONTRACTS[operation]
         binding = runtime_bindings.restore(self.bundle,operation)
+        prompt = binding.version.contract(operation)['prompt']
+        strategy = binding.tools.get('answer_strategy')
+        if strategy and len(canonical(body)) > strategy['max_input_chars']:
+            raise RuntimeUnavailable('本轮输入超过已固定灰度策略的评测范围。')
         method = binding.settings['method']
-        with binding.llm() as llm:
-            response = llm.with_structured_output(schema,method=method,
-                strict=True if method=='json_schema' else None,include_raw=True).invoke([
-                    ('system',prompt),('human',json.dumps(body,ensure_ascii=False))])
+        token = MEMORY_REFERENCES.set(references)
+        try:
+            with binding.llm() as llm:
+                response = llm.with_structured_output(schema,method=method,
+                    strict=True if method=='json_schema' else None,include_raw=True).invoke([
+                        ('system',prompt),('human',json.dumps(body,ensure_ascii=False))])
+        finally:
+            MEMORY_REFERENCES.reset(token)
+        self.check_context()
         return parse_response(response,schema).model_dump()
 
     def plan(self, goal):
@@ -213,6 +309,8 @@ class Run:
         value['search_queries'] = [query] if query else value['search_queries'][:1]
         if 'analyze_papers' not in actions:
             value['deliverables'] = ['paper_list']
+        elif 'generate_review' not in actions:
+            value['deliverables'] = ['paper_list','paper_analysis','comparison_matrix']
         value['steps'] = [dict(number=i,action=action,title=ACTION_LABELS[action],
             purpose=value['objective'],inputs=['固定研究范围'],outputs=['当前步骤结果'],depends_on=[i-1] if i>1 else [])
             for i,action in enumerate(actions,1)]
@@ -283,18 +381,7 @@ class Run:
         if not evidence:
             return {'claims':[],'gaps':questions,'evidence':{},'stop_reason':'missing_fulltext'}
         # Preserve at least one fragment per paper while bounding each request.
-        ordered = []
-        for row in evidence:
-            if all(prior['paper_id'] != row['paper_id'] for prior in ordered):
-                ordered.append(row)
-        first = {row['evidence_id'] for row in ordered}
-        ordered.extend(row for row in evidence if row['evidence_id'] not in first)
-        chosen, size = [], 0
-        for row in ordered:
-            size += len(row['text'])
-            if size > 48000:
-                break
-            chosen.append(row)
+        chosen = answer_materials(evidence)
         offered = {row['evidence_id']:row for row in chosen}
         body = {'questions':questions,'evidence':[
             {k:r[k] for k in ('evidence_id','paper_id','paper_title','text','page_number')} for r in chosen]}
@@ -346,16 +433,21 @@ class Run:
     def execution(self, plan, selected):
         if len(selected)<2:
             return None
-        actions = ['select_library_papers','analyze_papers','compare_papers','generate_review']
+        actions = ['select_library_papers','analyze_papers','compare_papers']
+        if not self.sop or self.sop['definition']['workflow']=='review':
+            actions.append('generate_review')
         record = self.revision(plan,actions)
         submitted, task = self.child(lambda q:research_execution.start_library_execution(record['id'],
             research_execution.LibraryExecutionRequest(expected_revision=record['revision'],
-                papers=[{'paper_id':row['paper_id'],'analysis_id':row['analysis_id']} for row in selected],
+                papers=[{'paper_id':row['paper_id'],'analysis_id':row['analysis_id'],
+                         **({'expected_document_id':row['document_id'],
+                             'expected_document_sha256':row['document_sha256']} if self.sop else {})} for row in selected],
                 analysis_scope='fast'),q))
         self.state['execution_id'] = submitted['execution_id']
         if task['status']!='succeeded':
             raise ChildStopped(task)
-        execution = plan_reports.source_run(record['id'],submitted['execution_id'])
+        source_run = coverage.source_run if self.sop and self.sop['definition']['workflow']=='coverage' else plan_reports.source_run
+        execution = source_run(record['id'],submitted['execution_id'])
         fixed = {row['paper_id']:(row['document_id'],row['document_sha256']) for row in selected}
         for paper in execution['papers']:
             source = paper['fulltext']
@@ -423,6 +515,15 @@ def run_research(run):
     state = run.state
     goal = '\n'.join(item['text'] for item in state['messages']
                      if item['role']=='user' and not item.get('approval'))
+    if run.sop:
+        original=run.once('sop_plan','正在制定 SOP 研究计划',lambda:run.plan(goal))
+        if state.get('plan_id')!=original['id']:
+            run.record_plan(original)
+        workflow=run.sop['definition']['workflow']
+        selected=run.sop['papers']
+        specific=[row['paper_id'] for row in selected]
+        terms=materials.terms_for({'terms':[]},original['plan'])
+        return finish_research(run,'sop',{'deliverable':workflow},original,selected,terms,specific,len(specific))
     tag = 'clarified' if state.get('clarified') else 'initial'
     intent = run.once(tag+'_intent','正在理解你的需求',lambda:run.model('dialogue',{'request':goal}))
     if intent['clarification']:
@@ -453,9 +554,12 @@ def finish_research(run, tag, intent, original, selected, terms, specific, limit
     plan = original['plan']
     questions = plan['research_questions']
     is_report = intent['deliverable']=='report'
+    needs_coverage = is_report or intent['deliverable']=='coverage' or intent['deliverable']=='review'
+    is_report = is_report or intent['deliverable']=='review'
+    allows_reread = not run.sop or run.sop['definition']['rereads']>0
     paper_ids = [row['paper_id'] for row in selected]
     missing = [f'指定文献 P{p} 缺少符合范围的可读全文。' for p in specific if p not in paper_ids]
-    expected = plan['scope'].get('requested_paper_count')
+    expected = len(specific) if run.sop else plan['scope'].get('requested_paper_count')
     if expected and len(selected)<expected:
         missing.append(f'当前只有 {len(selected)} 篇符合条件的可读论文，原需求为 {expected} 篇。')
     evidence = run.once(tag+'_read','正在读取已有论文原文',lambda:materials.evidence_for(selected,terms))
@@ -464,20 +568,25 @@ def finish_research(run, tag, intent, original, selected, terms, specific, limit
     run.save('已保存首轮核验结果')
     gaps = [*verified['gaps'],*missing]
     initial_execution = None
-    if is_report and len(selected)>=2:
+    coverage_id = None
+    coverage_attempted_reread = False
+    if needs_coverage and len(selected)>=2:
         initial_execution, assessed = run_report_inputs(run,tag,original,selected)
+        coverage_id = assessed['id'] if assessed else None
         coverage_gaps = uncovered(assessed)
-        if coverage_gaps:
+        if coverage_gaps and allows_reread:
+            coverage_attempted_reread = True
             refined = run.once(tag+'_report_reread','正在补读并复核综述的证据缺口',
                                lambda:run.refine_report(assessed))
             if refined:
                 initial_execution = refined
+                coverage_id = refined['coverage']['id']
                 coverage_gaps = uncovered(refined['coverage'])
         gaps.extend(coverage_gaps)
     elif is_report:
         gaps.append('跨论文综述至少需要两篇有可读全文的论文。')
 
-    if gaps:
+    if gaps and allows_reread and not (run.sop and coverage_attempted_reread):
         more = run.once(tag+'_reread','正在补读相关原文',lambda:materials.evidence_for(
             selected,terms,[r['evidence_id'] for r in evidence]))
         if more:
@@ -488,12 +597,15 @@ def finish_research(run, tag, intent, original, selected, terms, specific, limit
                 gaps = [*verified['gaps'],*missing]
                 if is_report and initial_execution is None:
                     gaps.append('跨论文综述至少需要两篇有可读全文的论文。')
-                elif is_report:
+                elif needs_coverage:
                     gaps.extend(coverage_gaps)
                 state['result'] = {**verified, 'paper_ids': paper_ids}
                 run.save('已保存补读核验结果')
 
-    query = next(iter(plan.get('search_queries', [])), next(iter(terms), None))
+    # External queries must not fall back to terms inferred from memory notes.
+    uses_memory = any(snapshot and snapshot['entries'] for snapshot in (run.memory, run.public_memory))
+    fallback_query = None if uses_memory else next(iter(terms), None)
+    query = next(iter(plan.get('search_queries', [])), fallback_query)
     can_search = bool(gaps and not specific and len(selected)<limit and query)
     if can_search and state['external']=='ask':
         scope = plan['scope']
@@ -529,6 +641,8 @@ def finish_research(run, tag, intent, original, selected, terms, specific, limit
     if not paper_ids and not specific:
         gaps.insert(0,'站内文献库没有找到符合本轮范围且有可读全文的论文。')
     result = {**verified,'gaps':list(dict.fromkeys(gaps)),'paper_ids':paper_ids}
+    if run.sop and coverage_id:
+        result['coverage_id']=coverage_id
     if is_report and initial_execution:
         report = run.once(tag+'_report','正在生成综述并进行发布前独立审查',
             lambda:run.report(initial_execution,plan))
@@ -586,6 +700,9 @@ def worker(identifier):
             raise RuntimeUnavailable('上一调用状态未知，请查看已保留的执行结果。')
         with tasks.task_scope(identifier):
             runtime_bindings.restore(run.bundle,'dialogue')
+            run.check_context()
+            if run.sop:
+                materials.verify_selection(run.sop['papers'])
             run.save('正在恢复研究步骤')
             run_research(run)
     except Exception as exc:
@@ -618,3 +735,11 @@ def worker(identifier):
                  status='failed',error=error)
     finally:
         ACTIVE.reset(token)
+        if lab.enabled() and run.bundle.get('dialogue_answer',{}).get('lab_release'):
+            try:
+                from evaluation.lab_release import observe
+                current = tasks.get_task(identifier)
+                if current['dialogue']['status'] in {'succeeded','partial','failed'}:
+                    observe(current)
+            except Exception as exc:
+                logger.warning('实验室灰度观测写入失败 task=%s error_type=%s',identifier,type(exc).__name__)

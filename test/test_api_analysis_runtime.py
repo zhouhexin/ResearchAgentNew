@@ -155,6 +155,32 @@ def test_runtime_change_between_batches_records_explicit_nonretryable_error(pinn
     assert result['result_id'] is None and len(state['requests']) == 1
 
 
+def test_new_analysis_uses_current_code_after_original_version_blocks_resume(pinned_api, monkeypatch):
+    from agent import agent_version, runtime_snapshot
+
+    client, state = pinned_api
+    original = runtime_snapshot.code_manifest()
+    current = [original]
+    monkeypatch.setattr(runtime_snapshot, 'code_manifest', lambda root=None:current[0])
+    monkeypatch.setattr(agent_version, 'code_manifest', lambda root=None:current[0])
+    state['fail_on'] = {2, 3}
+    first = launch(client)
+    assert first['status'] == 'failed' and first['completed_batches'] == 1
+    current[0] = dict(original, content_fingerprint=runtime_snapshot.fingerprint({'changed':'analysis'}))
+    before = len(state['requests'])
+    response = client.post('/api/v1/analyses', json={'paper_id':1, 'resume_task_id':first['id']})
+    assert response.status_code == 409
+    assert response.json()['detail']['reason'] == 'code_changed'
+    assert len(state['requests']) == before
+
+    new = launch(client, force_restart=True)
+    assert new['status'] == 'succeeded' and new['resumed_batches'] == 0
+    assert new['agent_version_id'] != first['agent_version_id']
+    assert new['batch_run_key'] != first['batch_run_key']
+    assert len(state['requests']) == before + 2
+    assert client.get('/api/v1/tasks/' + first['id']).json()['completed_batches'] == 1
+
+
 def test_missing_version_tables_give_actionable_error_before_enqueue(pinned_api):
     from storage.runtime_versions import TABLES
     client, state = pinned_api

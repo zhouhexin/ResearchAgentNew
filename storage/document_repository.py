@@ -31,10 +31,13 @@ class PaperDocumentRepository:
 
         document.validate()
 
-        with self.SessionLocal.begin() as session:
+        from api.lab_dispatch import fence
+        from storage.lab import enabled
+        shared = enabled()
+        with fence(), self.SessionLocal.begin() as session:
 
             # 1. 确认对应论文存在
-            if session.get(PaperRecord, paper_id) is None:
+            if session.get(PaperRecord, paper_id, with_for_update=shared) is None:
                 raise ValueError(
                     "paper_id 不存在，请先保存论文元数据"
                 )
@@ -98,6 +101,8 @@ class PaperDocumentRepository:
 
             # 5. 来源相同但内容变化：更新记录
             else:
+                if shared:
+                    raise ValueError('共享原文已有固定版本，请以新文件加入文献库。')
                 row.source_type = document.source_type
                 row.parser = document.parser
                 row.content = document.text

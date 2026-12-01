@@ -5,6 +5,7 @@ import json
 import sqlite3
 from uuid import uuid4
 
+from api.lab_dispatch import submit as dispatch_task
 from fastapi import APIRouter,BackgroundTasks,HTTPException
 from pydantic import BaseModel,ConfigDict,Field,model_validator
 
@@ -177,7 +178,7 @@ def start_report(plan_id:str,execution_id:str,body:ReportRequest,background_task
             record.update(provenance.fields(task), **runtime_bindings.metadata(bundle, 'review'))
             db.execute('INSERT INTO tasks VALUES (?,?)',(task_id,json.dumps(task,ensure_ascii=False)))
             db.execute('INSERT OR REPLACE INTO plan_reports VALUES (?,?,?,?,?)',(record['id'],plan_id,execution_id,key,json.dumps(record,ensure_ascii=False)))
-        background_tasks.add_task(worker,record)
+        dispatch_task(background_tasks, worker,record)
         return {'task_id':task_id,'report_id':record['id'],'reused':False}
     except RuntimeUnavailable as exc:raise runtime_bindings.unavailable(exc) from None
     except (sqlite3.Error,OSError):raise HTTPException(503,detail='无法保存计划报告任务。') from None
@@ -185,11 +186,17 @@ def start_report(plan_id:str,execution_id:str,body:ReportRequest,background_task
 
 @router.get('/{plan_id}/executions/{execution_id}/reports')
 def list_reports(plan_id:str,execution_id:str):
+    from api.lab_library import shared_dependencies, unavailable_shared
     with tasks.connection() as db:
         initialize(db);read_execution(db,plan_id,execution_id)
         items=[]
         for row in db.execute('SELECT payload FROM plan_reports WHERE plan_id=? AND execution_id=? ORDER BY rowid DESC',(plan_id,execution_id)):
-            record=deepcopy(json.loads(row[0]));task=tasks_state(db,record['task_id']);record.update(status=task['status'],error=task['error'],task=task)
-            if record.get('review_task_id'):record['review_task']=tasks_state(db,record['review_task_id'])
+            record=deepcopy(json.loads(row[0]));task=tasks_state(db,record['task_id']);record.update(status=task['status'],error=task['error'],task=tasks.public_task(task))
+            if record.get('review_task_id'):
+                record['review_task']=tasks.public_task(tasks_state(db,record['review_task_id']))
+            if (unavailable_shared(shared_dependencies(record)) or
+                    record.get('review_task', {}).get('unavailable_analysis_ids')):
+                record.update(comparison=None, context=None, review_id=None, error={
+                    'code':'LAB_ANALYSIS_SHARE_UNAVAILABLE','message':'依赖的实验室分析已撤回。','retryable':False})
             items.append(record)
         return {'items':items}

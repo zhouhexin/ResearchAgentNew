@@ -4,6 +4,7 @@ import json
 import sqlite3
 from uuid import uuid4
 
+from api.lab_dispatch import submit as dispatch_task
 from fastapi import APIRouter, BackgroundTasks, HTTPException
 from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -14,6 +15,7 @@ from agent.runtime_snapshot import RuntimeUnavailable, fingerprint
 from api import claim_reviews, provenance, research_execution, reviews, runtime_bindings, tasks
 from evaluation.claim_quality import error_info
 from storage.coverage_reports import CoverageArtifact
+from storage.lab import artifact_key
 from storage.research_provenance import save_once
 from api.analysis_runtime import RuntimeStorageUnavailable
 
@@ -42,19 +44,22 @@ class CoverageRequest(BaseModel):
 def store(value):
     copy = deepcopy(value)
     envelope = {'content': copy, 'content_sha256': fingerprint(copy)}
-    provenance.transaction(lambda session: save_once(session, CoverageArtifact, value['id'], envelope))
+    provenance.transaction(lambda session: save_once(session, CoverageArtifact, artifact_key(value['id']), envelope))
 
 
 def read(identifier):
     def query(session):
-        row = session.get(CoverageArtifact, identifier)
+        row = session.get(CoverageArtifact, artifact_key(identifier))
         return row.payload if row else None
     envelope = provenance.transaction(query)
     if envelope is None:
         raise HTTPException(404, detail='覆盖报告或请求不存在。')
     if envelope['content']['id'] != identifier or fingerprint(envelope['content']) != envelope['content_sha256']:
         raise RuntimeUnavailable('覆盖产物内容校验失败。')
-    return envelope['content']
+    from api.lab_library import require_shared_access, shared_dependencies
+    value = envelope['content']
+    require_shared_access(shared_dependencies(value))
+    return value
 
 
 def source_run(plan_id, execution_id):
@@ -217,7 +222,7 @@ def start_coverage(plan_id: str, execution_id: str, body: CoverageRequest, backg
                 'analysis_ids': record['selection']['analysis_ids'], 'research_questions': [q['question'] for q in record['input']['questions']],
                 'resumed_from_task_id': previous['id'] if previous else None})
         if not task.get('_reused'):
-            background_tasks.add_task(worker, task['id'])
+            dispatch_task(background_tasks, worker, task['id'])
         return {'task_id': task['id'], 'request_id': task['coverage_request_id'], 'reused': bool(task.get('_reused'))}
     except RuntimeUnavailable as exc:
         raise runtime_bindings.unavailable(exc) from None
@@ -236,7 +241,7 @@ def list_coverage(plan_id: str, execution_id: str):
     items = []
     for task in reversed(related):
         if task.get('type')=='coverage_check' and task.get('plan_id')==plan_id and task.get('execution_id')==execution_id:
-            items.append({'request_id': task['coverage_request_id'], 'task': task})
+            items.append({'request_id': task['coverage_request_id'], 'task': tasks.public_task(task)})
     return {'items': items}
 
 
@@ -286,6 +291,8 @@ def download(result_id: str, format: str):
     if format not in {'json','md'}:
         raise HTTPException(422, detail='仅支持 JSON 和 Markdown。')
     result = get_coverage(result_id)
+    from storage.lab_operations import record_export
+    record_export('export_coverage', result_id)
     return Response(json.dumps(result, ensure_ascii=False, indent=2) if format=='json' else markdown(result),
         media_type='application/json' if format=='json' else 'text/markdown',
         headers={'Content-Disposition': f'attachment; filename="question_coverage.{format}"', 'X-Content-Type-Options': 'nosniff'})

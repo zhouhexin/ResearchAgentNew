@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import {computed,onBeforeUnmount,onMounted,ref,watch} from 'vue'
 import {api,mode} from '../api'
+import {session} from '../api/session'
 import {readStorage} from '../api/utils'
 import {useTaskStore} from '../stores/tasks'
 import {deliverableNames,planActionNames,planVenues,venueNames,venuePlatforms} from '../types/planning'
@@ -12,7 +13,7 @@ import LibraryExecutionWorkspace from './LibraryExecutionWorkspace.vue'
 const props=defineProps<{initialPlanId?:string;initialTaskId?:string;initialSearchRunId?:string}>()
 const emit=defineEmits<{(e:'opened',id:string):void}>()
 const store=useTaskStore(),storageKey=`rp-research-planning-${mode()}`
-const cached=readStorage<{goal?:string;task_id?:string}|null>(storageKey,{})
+const cached=session.enabled?null:readStorage<{goal?:string;task_id?:string}|null>(storageKey,{})
 const goal=ref(typeof cached?.goal==='string'?cached.goal:''),taskId=ref(''),record=ref<ResearchPlanRecord|null>(null),draft=ref<ResearchPlan|null>(null)
 const fields=ref<Record<string,string>>({}),stepFields=ref<Record<number,{inputs:string;outputs:string}>>({})
 const venueMode=ref('arxiv')
@@ -26,7 +27,7 @@ const scopeFields={languages:'文献语言',requested_sources:'用户指定的�
 let version=0
 const clone=<T,>(value:T):T=>JSON.parse(JSON.stringify(value))
 const lines=(text?:string)=>(text||'').split('\n').map(value=>value.trim()).filter(Boolean)
-function persist(){try{localStorage.setItem(storageKey,JSON.stringify({goal:goal.value,task_id:taskId.value}))}catch{/* 保存功能仍可使用服务端。 */}}
+function persist(){if(session.enabled)return;try{localStorage.setItem(storageKey,JSON.stringify({goal:goal.value,task_id:taskId.value}))}catch{/* 保存功能仍可使用服务端。 */}}
 function snapshot(){
  if(!draft.value)return null
  const value=clone(draft.value)

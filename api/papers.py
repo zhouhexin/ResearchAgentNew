@@ -27,7 +27,7 @@ import logging
 from sqlalchemy.exc import IntegrityError
 
 from api.schemas import PaperBatchRequest
-from api.pdf_files import local_pdf_path
+from api.pdf_files import pdf_preview_url
 from api.analysis_results import current_analysis_paper_ids
 from models import Paper
 
@@ -87,10 +87,7 @@ def list_paper_documents(paper_id: int):
                     "page_count": document.page_count,
                     "content_sha256": document.content_sha256,
                     "chunk_count": count,
-                    "pdf_file_url": (
-                        f"/api/v1/documents/{document.id}/file"
-                        if local_pdf_path(document) is not None else None
-                    ),
+                    "pdf_file_url": pdf_preview_url(document),
                 }
                 for document, count in rows
             ]

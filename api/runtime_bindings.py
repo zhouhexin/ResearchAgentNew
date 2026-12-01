@@ -24,19 +24,29 @@ OPERATIONS.update({name:'review' if name == 'dialogue_verify' else 'research'
                    for name in dialogue_protocol.CONTRACTS})
 
 def enabled():
+    from storage import lab
+    if lab.enabled():
+        return True
     value = os.getenv('RESEARCH_RUNTIME_PINNING', 'false').strip().lower()
     if value not in {'true', 'false'}:
         raise ValueError('RESEARCH_RUNTIME_PINNING 必须为 true 或 false。')
     return value == 'true'
 
 
-def contracts(operation):
+def contracts(operation, answer_strategy=None, answer_skills=None):
     from agent import paper_analyzer, research_planner, research_search, claim_reference_verifier, question_coverage
     from review import questions, synthesis
     from review import report_review
     from api.analysis_runtime import contracts as analysis_contracts
     if operation in dialogue_protocol.CONTRACTS:
         prompt, schema = dialogue_protocol.CONTRACTS[operation]
+        if operation == 'dialogue_answer' and answer_strategy:
+            from evaluation.dialogue_replay import prompt_for_strategy
+            from evaluation.task_replay import Strategy
+            prompt = prompt_for_strategy(prompt, Strategy.model_validate(answer_strategy))
+        if operation == 'dialogue_answer' and answer_skills:
+            prompt += '\n本轮固定 SOP 技能，仅用于组织答案并核对条件，不改变证据或权限。\n'
+            prompt += '\n'.join(f"[{skill['id']}@{skill['revision']}] {skill['instructions']}" for skill in answer_skills)
         return {operation: {'prompt':prompt, 'schema':schema.model_json_schema(),
                             'message_builders':inspect.getsource(dialogue_protocol)}}
     if operation == 'analysis':
@@ -62,7 +72,7 @@ def _positive(name, default):
     return value
 
 
-def capture_bundle(operations=None):
+def capture_bundle(operations=None, *, answer_release=None, answer_skills=None):
     from api.analyses import model_settings, batch_settings
     from tools.execution_config import capture as capture_tools
     from review.synthesis import review_output_tokens
@@ -84,18 +94,26 @@ def capture_bundle(operations=None):
     settings['analysis'].update(retries=0, batch_size=2, batch_max_chars=max_chars,
                                 batch_retries=batch_retries, scope='full')
     tool_config = capture_tools()
-    versions, runtimes = {}, {}
+    versions, runtimes, route = {}, {}, None
     # 共用一次代码/依赖清单，角色各自保存实际 Prompt/Schema 和调用预算。
     base = AgentVersion.capture(role='research', contracts=contracts('planning'), tools={}, quote_protocol='p0-v1')
     selected = {key: OPERATIONS[key] for key in (DEFAULT_OPERATIONS if operations is None else operations)}
     for operation, role in selected.items():
-        versions[operation] = base.model_copy(update={
-            'role': role, 'contracts_json': canonical(contracts(operation)),
-            'tools_json': canonical({'operation': operation, 'settings': settings[operation], 'search': tool_config}),
-            'quote_protocol': {'claim_review': 'references-v2', 'report_review': 'report-references-v1',
-                               'coverage': COVERAGE_POLICY}.get(operation, 'p0-' + operation + '-v1')})
         runtimes[operation] = capture_runtime(read_timeout=settings[operation]['timeout'],
             retries=settings[operation]['retries'], max_output_tokens=settings[operation].get('output_tokens'))
+        tools = {'operation':operation, 'settings':settings[operation], 'search':tool_config}
+        if operation == 'dialogue_answer' and answer_skills:
+            tools['answer_skills'] = answer_skills
+        if operation == 'dialogue_answer' and answer_release and settings[operation]['method'] == 'json_schema':
+            actual = runtimes[operation].model_dump()
+            if {**actual,'retries':0} == answer_release['runtime']:
+                route = {key:answer_release[key] for key in ('revision','bucket','decision_id','variant','binding_id')}
+                tools.update(answer_strategy=answer_release['strategy'], lab_release=route)
+        versions[operation] = base.model_copy(update={
+            'role': role, 'contracts_json': canonical(contracts(operation, tools.get('answer_strategy'),tools.get('answer_skills'))),
+            'tools_json': canonical(tools),
+            'quote_protocol': {'claim_review': 'references-v2', 'report_review': 'report-references-v1',
+                               'coverage': COVERAGE_POLICY}.get(operation, 'p0-' + operation + '-v1')})
     engine, Session = make_db(os.environ['DATABASE_URL'])
     try:
         with Session.begin() as session:
@@ -106,8 +124,11 @@ def capture_bundle(operations=None):
         raise RuntimeStorageUnavailable('P0 版本仓库不可用，请检查连接并执行 python -m storage.init_runtime_versions。') from None
     finally:
         engine.dispose()
-    return {operation: {'agent_version_id': versions[operation].id, 'runtime_snapshot_id': runtimes[operation].id}
-            for operation in selected}
+    bundle = {operation: {'agent_version_id': versions[operation].id, 'runtime_snapshot_id': runtimes[operation].id}
+              for operation in selected}
+    if route:
+        bundle['dialogue_answer']['lab_release'] = route
+    return bundle
 
 
 def bundle_for(source=None):
@@ -136,6 +157,8 @@ def restore(bundle, operation):
     if not isinstance(version, AgentVersion) or not isinstance(runtime, RuntimeSnapshot) or version.role != OPERATIONS[operation]:
         raise RuntimeUnavailable('角色运行版本不匹配。')
     binding = Binding(version, runtime, operation)
+    if binding.tools.get('lab_release') != refs.get('lab_release'):
+        raise RuntimeUnavailable('灰度指派与固定运行版本不一致。')
     binding.check()
     return binding
 
@@ -154,7 +177,7 @@ class Binding:
 
     def check(self):
         self.version.assert_available()
-        if json.loads(self.version.contracts_json) != contracts(self.operation):
+        if json.loads(self.version.contracts_json) != contracts(self.operation,self.tools.get('answer_strategy'),self.tools.get('answer_skills')):
             raise RuntimeUnavailable('原角色 Prompt 或 Schema 已改变。')
         resolve_runtime(self.runtime)
         from tools.execution_config import check
