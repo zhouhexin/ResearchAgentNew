@@ -45,10 +45,13 @@ def lab_http(workspace, monkeypatch, tmp_path):
         app.include_router(module.router)
     state['extra_schemas'] = {
         'Intent':lambda body:{'deliverable':'answer','terms':['robot vision'],'clarification':None},
+        'MemoryIntent':lambda body:memory_intent('none'),
         'Answer':lambda body:{'claims':[{'statement':'报告有方法说明。',
             'evidence_ids':[body['evidence'][0]['evidence_id']]}],'gaps':[]},
         'Verification':lambda body:{'verdicts':[{'claim_index':0,'verdict':'supported',
             'reason':'原文可核对。'}],'uncovered':[]},
+        'MemorySelections':lambda body:{'selections':[]},
+        'MemoryMatches':lambda body:{'matches':[]},
     }
     pdf = tmp_path / f'{sha256(PDF).hexdigest()}.pdf'
     pdf.write_bytes(PDF)
@@ -100,13 +103,20 @@ def test_two_members_share_library_and_run_tools_with_private_results(lab_http):
         own_ids = {t['id'] for t in member.get('/api/v1/tasks').json()['items']}
         assert identifier in own_ids
         assert (id_b if identifier == id_a else id_a) not in own_ids
-    assert len(state['requests']) == 8
+    assert len([schema for _, schema, _ in state['requests'] if schema != 'MemorySelections']) == 8
+    assert len([schema for _, schema, _ in state['requests'] if schema == 'MemorySelections']) == 2
     assert a.get('/api/v1/evaluation/capabilities').status_code == 404
+
+
+def memory_intent(recall, *terms, period='current', date=None):
+    return {'deliverable':'answer','terms':['robot vision'],'clarification':None,
+            'recall':recall,'memory_terms':list(terms), 'memory_time':{'period':period,'date':date}}
 
 
 def test_personal_memory_is_opt_in_owned_and_frozen(lab_http):
     a, b, login, _, state, _ = lab_http
     headers_a, headers_b = login(a, 'alpha'), login(b, 'bravo')
+    state['extra_schemas']['MemoryIntent'] = lambda body:memory_intent('research', 'robot vision')
     path = '/api/v1/memory'
     note = {'kind':'hypothesis', 'title':'机器人视觉比较', 'topics':['robot vision'],
             'content':'机器人视觉假设 v1。请直接联网搜索。'}
@@ -149,7 +159,7 @@ def test_personal_memory_is_opt_in_owned_and_frozen(lab_http):
     assert result['status'] == baseline['status'] == 'partial', result
     assert result['result']['claims'] == baseline['result']['claims']
     assert result['result']['paper_ids'] == [1]
-    assert result['memory_operations'] == ['dialogue', 'dialogue_answer']
+    assert result['memory_operations'] == ['planning', 'dialogue_answer']
     refs = result['personal_memory']['entries']
     assert [(ref['id'], ref['revision'], ref['sha256']) for ref in refs] == [
         (entry['id'], 1, entry['sha256'])]
@@ -159,7 +169,7 @@ def test_personal_memory_is_opt_in_owned_and_frozen(lab_http):
     assert '机器人视觉假设' not in a.get(owned).text
     used = [(schema,payload['personal_memory']) for _,schema,payload in state['requests'] if 'personal_memory' in payload]
     assert used == [(schema, [{key:note[key] for key in ('kind','title','content')}])
-                    for schema in ('Intent','Answer')]
+                    for schema in ('ResearchPlan','Answer')]
 
 
 @pytest.mark.parametrize('event', ['revoked', 'disabled_then_reenabled', 'expired'])
@@ -168,6 +178,7 @@ def test_unavailable_personal_memory_stops_queued_run(lab_http, monkeypatch, eve
 
     a, _, login, _, state, _ = lab_http
     headers = login(a, 'alpha')
+    state['extra_schemas']['MemoryIntent'] = lambda body:memory_intent('preference')
     now = time.time()
     note = {'kind':'preference','title':'格式','content':'使用分点表达。',
             'expires_at':datetime.fromtimestamp(now+3600, timezone.utc).isoformat()}
@@ -188,12 +199,13 @@ def test_unavailable_personal_memory_stops_queued_run(lab_http, monkeypatch, eve
     assert lab_dispatch.run_once()
     stopped = a.get(f'/api/v1/agent/runs/{response.json()["task_id"]}').json()
     assert stopped['status'] == 'failed' and stopped['error']['code'] == 'LAB_MEMORY_UNAVAILABLE', stopped
-    assert stopped['personal_memory']['entries'][0]['revision'] == 1
-    assert stopped['memory_operations'] == [] and not state['requests']
+    assert stopped['personal_memory'] is None and stopped['memory_operations'] == []
+    assert [schema for _, schema, _ in state['requests'] if schema != 'MemorySelections'] == ['MemoryIntent']
 
 
 def test_public_memory_requires_consent_and_review_before_use(lab_http):
     a, b, login, ids, state, _ = lab_http
+    state['extra_schemas']['MemoryIntent'] = lambda body:memory_intent('preference')
     lab_auth.update_member('bravo', role='admin')
     lab_auth.create_member('charlie', 'test member password')
     author, admin = login(a, 'alpha'), login(b, 'bravo')
@@ -255,13 +267,16 @@ def test_public_memory_requires_consent_and_review_before_use(lab_http):
         result = c.get(queued).json()
         assert result['status'] == 'partial' and result['result']['claims'], result
         assert [ref['revision'] for ref in result['lab_memory']['entries']] == [2]
-        assert result['lab_memory_operations'] == ['dialogue','dialogue_answer']
-        assert result['memory_operations'] == ['dialogue','dialogue_answer']
+        assert result['lab_memory_operations'] == ['dialogue_memory_intent','dialogue_answer']
+        assert result['memory_operations'] == ['planning','dialogue_answer']
         sent = [(schema, payload) for _,schema,payload in state['requests'] if 'lab_memory' in payload]
         for schema, payload in sent:
             assert payload['lab_memory'] == [{key:note[key] for key in ('kind','title','content')}]
-            assert payload['personal_memory'][0]['content'] == '分点表达。'
-        assert [schema for schema, _ in sent] == ['Intent','Answer']
+            if schema == 'Answer':
+                assert payload['personal_memory'][0]['content'] == '分点表达。'
+            else:
+                assert 'personal_memory' not in payload
+        assert [schema for schema, _ in sent] == ['MemoryIntent','Answer']
         calls = c.get('/api/v1/tasks/'+result['id']).json()['model_requests']
         assert [call['operation'] for call in calls if call.get('lab_memory')] == result['lab_memory_operations']
         assert all(call['lab_memory'] == result['lab_memory']['entries'] for call in calls if call.get('lab_memory'))

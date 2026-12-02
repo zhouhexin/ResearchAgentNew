@@ -12,7 +12,7 @@ export interface MemoryNote extends MemoryText {
 export interface MemoryItem {
   id: string
   revision: number
-  status: 'active' | 'disabled' | 'revoked'
+  status: 'active' | 'disabled' | 'revoked' | 'pending'
   updated_at: number
   note: MemoryNote
 }
@@ -20,7 +20,10 @@ export interface MemoryItem {
 export interface MemorySnapshot {
   policy: string
   context_characters: number
-  entries: {id: string; revision: number; sha256: string; kind: MemoryNote['kind'] | LabMemoryNote['kind']}[]
+  mode?: 'none' | 'preference' | 'research' | 'status' | 'original'
+  time?: {kind: 'current' | 'as_of' | 'previous'; timezone: string; date?: string}
+  entries: {id: string; revision: number; sha256: string; kind: MemoryNote['kind'] | LabMemoryNote['kind'];
+    recorded_at?: number}[]
 }
 
 export interface LabMemoryNote extends MemoryText {
@@ -30,7 +33,7 @@ export interface LabMemoryNote extends MemoryText {
 
 export interface LabMemoryItem extends Omit<MemoryItem, 'note' | 'status'> {
   note: LabMemoryNote & {source: {paper_title: string; page_number: number | null} | null}
-  status: MemoryItem['status'] | 'candidate'
+  status: Exclude<MemoryItem['status'], 'pending'> | 'candidate'
   owner_id: string
   author: string
   reviewer?: string

@@ -12,6 +12,11 @@ export interface DialogueEvidence {
   text: string
 }
 
+export interface DialogueMemoryText {
+  title: string
+  content: string
+}
+
 export interface DialogueRun {
   id: string
   status: 'queued' | 'running' | 'waiting' | 'partial' | 'succeeded' | 'failed'
@@ -28,6 +33,7 @@ export interface DialogueRun {
     draft_id?: string
     stop_reason?: string
     message?: string
+    memory_lookup?: boolean
   } | null
   error?: {code: string; message: string} | null
   plan_id?: string
@@ -36,6 +42,15 @@ export interface DialogueRun {
   calls_used: number
   can_resume: boolean
   personal_memory?: MemorySnapshot | null
+  memory_originals?: DialogueMemoryText[]
+  memory_summaries?: DialogueMemoryText[]
+  memory_lookup_error?: string
+  memory_originals_error?: string
+  memory_input_tokens_estimate?: number
+  explicit_memory_write?: {ids: string[]; pending_ids?: string[]; withheld: number; failed: boolean} | null
+  memory_check_pending?: boolean
+  memory_conflicts?: {id:string; question:string; incoming:string; previous:string[];
+    decision:'this_dialogue'|'update'|null}[]
   memory_operations?: string[]
   lab_memory?: MemorySnapshot | null
   lab_memory_operations?: string[]
@@ -44,7 +59,7 @@ export interface DialogueRun {
 }
 
 export interface DialogueReply {
-  action: 'clarify' | 'allow_external' | 'local_only' | 'resume'
+  action: 'clarify' | 'allow_external' | 'local_only' | 'resume' | 'memory_this_dialogue' | 'memory_update'
   prompt_id?: string
   message?: string
 }

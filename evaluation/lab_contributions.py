@@ -25,7 +25,8 @@ def snapshot(task):
         raise RuntimeUnavailable('请等科研对话结束后再授权。')
     if task.get('sop'):
         raise RuntimeUnavailable('SOP 试跑与常规回答分别评测。')
-    if any(task.get(key) and task[key]['entries'] for key in ('personal_memory', 'lab_memory')):
+    if ((task['dialogue'].get('result') or {}).get('memory_lookup')
+            or any(task.get(key) and task[key]['entries'] for key in ('personal_memory', 'lab_memory'))):
         raise RuntimeUnavailable('该任务绑定了记忆记录，请使用未绑定记忆的任务。')
     state = task['dialogue']
     prefix = 'clarified' if state.get('clarified') else 'initial'

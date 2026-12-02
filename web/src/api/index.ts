@@ -1,4 +1,4 @@
-import type {DialogueReply,DialogueRun} from '../types/dialogue'
+import type {DialogueMemoryText,DialogueReply,DialogueRun} from '../types/dialogue'
 import type {LabMemoryItem,LabMemoryList,LabMemoryNote,MemoryItem,MemoryNote} from '../types/memory'
 import type {Contribution,ReleaseDecision,ReleaseState} from '../types/lab-evaluation'
 import type {SopDraft,SopPair,SopSelection,SopTemplate,SopVersion} from '../types/sop'
@@ -35,7 +35,9 @@ export const api={
    'POST','/lab-evaluation/release/publish',{decision_id,expected_revision,percent,reason,monitoring_review_id}),
  rollbackAnswer:(expected_revision:number)=>request<void>('POST','/lab-evaluation/release/rollback',{expected_revision}),
  startDialogue:(message:string,request_id:string,useMemory=false,useLabMemory=false,sop?:SopSelection)=>request<{task_id:string}>(
-   'POST','/agent/runs',{message,request_id,...(useMemory?{use_personal_memory:true}:{}),...(useLabMemory?{use_lab_memory:true}:{}),...(sop?{sop}:{})}),
+   'POST','/agent/runs',{message,request_id,...(useMemory?{use_personal_memory:true,
+     memory_timezone:Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'}:{}),
+     ...(useLabMemory?{use_lab_memory:true}:{}),...(sop?{sop}:{})}),
  personalMemory:()=>request<{items:MemoryItem[]}>('GET','/memory'),
  createMemory:(note:MemoryNote)=>request<MemoryItem>('POST','/memory',note),
  updateMemory:(item:MemoryItem,note:MemoryNote,status:'active'|'disabled')=>request<MemoryItem>('PATCH',`/memory/${encodeURIComponent(item.id)}`,{expected_revision:item.revision,note,status}),
@@ -49,6 +51,8 @@ export const api={
  labMemorySource:(item:LabMemoryItem)=>request<EvidenceRecord>(
    'GET',`/memory/lab/${encodeURIComponent(item.id)}/source`,undefined,{revision:item.revision}),
  dialogueRun:(id:string)=>request<DialogueRun>('GET',`/agent/runs/${encodeURIComponent(id)}`),
+ dialogueMemoryOriginals:(id:string)=>request<{items:DialogueMemoryText[]}>(
+   'GET',`/agent/runs/${encodeURIComponent(id)}/memory-originals`),
  replyDialogue:(id:string,body:DialogueReply)=>request<{task_id:string}>('POST',`/agent/runs/${encodeURIComponent(id)}/reply`,body),
  reviewDraft:(id:string)=>request<import('../types/report-check').ReviewDraftSource>('GET',`/reviews/drafts/${encodeURIComponent(id)}`),
  resumeReviewPublication:(id:string)=>request<{task_id:string}>('POST',`/reviews/drafts/${encodeURIComponent(id)}/publish`),

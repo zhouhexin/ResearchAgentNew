@@ -2,6 +2,7 @@
 import json
 import logging
 import re
+from datetime import datetime
 from time import time
 from typing import Literal
 from uuid import uuid4
@@ -10,12 +11,12 @@ from api.lab_dispatch import submit as dispatch_task
 from fastapi import APIRouter, BackgroundTasks, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from agent import dialogue_protocol as protocol
+from agent import dialogue_protocol as protocol, personal_memory
 from agent.dialogue_budget import ACTIVE, MEMORY_REFERENCES, RunBudget
 from agent.research_planner import ACTION_LABELS, ResearchPlan
 from agent.runtime_snapshot import RuntimeUnavailable, canonical
 from agent.sop_protocol import SopRun
-from api import (coverage, dialogue_materials as materials, fulltext, lab_memory, papers, plan_reports,
+from api import (coverage, dialogue_materials as materials, dialogue_memory, fulltext, lab_memory, papers, plan_reports,
                  rereads, research_execution, research_plans, research_search, runtime_bindings, tasks)
 from api import lab_sops
 from api.schemas import PaperBatchRequest, PaperToSave
@@ -63,13 +64,14 @@ class Submit(BaseModel):
     message: str = Field(min_length=2,max_length=4500)
     request_id: str | None = Field(default=None,pattern=r'^[A-Za-z0-9_-]{1,80}$')
     use_personal_memory: bool = False
+    memory_timezone: str = Field(default='UTC', min_length=1, max_length=80)
     use_lab_memory: bool = False
     sop: SopRun | None = None
 
 
 class Reply(BaseModel):
     model_config = ConfigDict(extra='forbid',str_strip_whitespace=True)
-    action: Literal['clarify','allow_external','local_only','resume']
+    action: Literal['clarify','allow_external','local_only','resume','memory_this_dialogue','memory_update']
     prompt_id: str | None = None
     message: str | None = Field(default=None,min_length=1,max_length=1000)
 
@@ -95,13 +97,30 @@ def describe(value):
     def memory_operations(scope):
         return list(dict.fromkeys(request['operation'] for request in value['model_requests']
             if request.get(scope) and request['status'] == 'completed'))
-    return {'id':value['id'],'status':'failed' if can_resume else run['status'],
+    memory = value.get('personal_memory')
+    lookup = {}
+    if (run.get('result') or {}).get('memory_lookup'):
+        original = memory['mode'] == 'original'
+        field = 'memory_originals' if original else 'memory_summaries'
+        try:
+            lookup[field] = lab_memory.personal_recall_context(memory, original=original, preview=not original)
+        except lab_memory.MemoryUnavailable:
+            lookup[field] = []
+            error_field = 'memory_originals_error' if original else 'memory_lookup_error'
+            lookup[error_field] = '个人记忆已失效，请发起新对话。'
+    return {**lookup, 'id':value['id'],'status':'failed' if can_resume else run['status'],
             'stage':value['stage'],'messages':run['messages'],
             'pending':run.get('pending'),'result':run.get('result'),'error':value.get('error'),
             'plan_id':run.get('plan_id'),'execution_id':run.get('execution_id'),
             'steps':list(run['steps']), 'calls_used':len(value['model_requests']),
-            'personal_memory':value.get('personal_memory'),
+            'personal_memory':memory,
             'memory_operations':memory_operations('personal_memory'),
+            'memory_input_tokens_estimate':sum(
+                request.get('personal_memory_input_tokens_estimate', 0) for request in value['model_requests']),
+            'explicit_memory_write':value.get('explicit_memory_write'),
+            'memory_conflicts':dialogue_memory.describe_conflicts(value),
+            'memory_check_pending':bool(value.get('memory_check_pending') and
+                time() - datetime.fromisoformat(value['updated_at']).timestamp() < 90),
             'lab_memory':value.get('lab_memory'),
             'lab_memory_operations':memory_operations('lab_memory'),
             'sop':{key:fixed[key] for key in ('id','revision','sha256','preview','definition')} if fixed else None,
@@ -113,6 +132,7 @@ def describe(value):
 @router.post('',status_code=202)
 def start(body:Submit, background_tasks:BackgroundTasks):
     try:
+        memory_clock = personal_memory.memory_clock(time(), body.memory_timezone) if body.use_personal_memory else None
         answer_release = None
         if lab.enabled() and not (body.use_personal_memory or body.use_lab_memory or body.sop):
             from evaluation.lab_release import choose
@@ -128,21 +148,33 @@ def start(body:Submit, background_tasks:BackgroundTasks):
             sop=lab_sops.freeze(body.sop)
             if sop['skills']:
                 settings['answer_skills']=sop['skills']
-        bundle = runtime_bindings.capture_bundle(runtime_bindings.OPERATIONS, **settings)
+        operations = [operation for operation in runtime_bindings.OPERATIONS
+                      if (operation != personal_memory.OPERATION or (lab.enabled() and not sop))
+                      and (operation != personal_memory.COMPARE_OPERATION or lab.enabled())
+                      and (operation != 'dialogue_memory_intent' or body.use_personal_memory)]
+        bundle = runtime_bindings.capture_bundle(operations, **settings)
         policy = 'local_only' if sop or NO_EXTERNAL.search(body.message) else (
             'allowed' if ALLOW_EXTERNAL.search(body.message) else 'ask')
         run = {'status':'queued','messages':[{'role':'user','text':body.message}],
                'external':policy,'steps':{},'pending':None}
-        memory = lab_memory.freeze(body.message) if body.use_personal_memory else None
+        catalogue = lab_memory.capture_personal_catalogue() if body.use_personal_memory else None
         public_memory = lab_memory.freeze(body.message, public=True) if body.use_lab_memory else None
         task = tasks.create_task(task_type=TYPE,stage='等待理解需求',deduplicate=bool(body.request_id),
             dedup_key=body.request_id,dedup_finished=True,metadata={'research_goal':body.message,'dialogue':run,'model_requests':[],
-                                               'personal_memory':memory,'lab_memory':public_memory,'sop':sop,
+                                               'personal_memory':None, 'personal_memory_catalogue':catalogue,
+                                               'personal_memory_clock':memory_clock,
+                                               'lab_memory':public_memory,'sop':sop,
+                                               'memory_check_pending':lab.enabled(),
                                                **runtime_bindings.metadata(bundle,'dialogue')})
-        if (task['research_goal'] != body.message or bool(task.get('personal_memory')) != body.use_personal_memory
+        memory_enabled = task.get('personal_memory_catalogue') is not None or bool(task.get('personal_memory'))
+        prior_clock = task.get('personal_memory_clock')
+        if (task['research_goal'] != body.message or memory_enabled != body.use_personal_memory
+                or (prior_clock and prior_clock['timezone'] != body.memory_timezone)
                 or bool(task.get('lab_memory')) != body.use_lab_memory
                 or sop_selection(task.get('sop')) != (body.sop.model_dump() if body.sop else None)):
             raise HTTPException(409,detail='提交编号已用于另一项需求、记忆设置或 SOP 版本。')
+        if lab.enabled() and (not task.get('_reused') or task.get('explicit_memory_write', {}).get('failed')):
+            dialogue_memory.remember_explicit(task)
         if not task.get('_reused') or task['status']=='queued':
             dispatch_task(background_tasks, worker,task['id'])
         return {'task_id':task['id']}
@@ -157,6 +189,19 @@ def detail(identifier:str):
     return describe(read_task(identifier))
 
 
+@router.get('/{identifier}/memory-originals')
+def memory_originals(identifier: str):
+    task = read_task(identifier)
+    snapshot = task.get('personal_memory')
+    if (not (task['dialogue'].get('result') or {}).get('memory_lookup')
+            or not snapshot or snapshot['mode'] != 'status'):
+        raise HTTPException(404, detail='本轮没有可展开的进度记录。')
+    try:
+        return {'items':lab_memory.personal_recall_context(snapshot, original=True)}
+    except lab_memory.MemoryUnavailable as exc:
+        raise runtime_bindings.unavailable(exc) from None
+
+
 def sop_selection(snapshot):
     if not snapshot:
         return None
@@ -167,6 +212,11 @@ def sop_selection(snapshot):
 @router.post('/{identifier}/reply',status_code=202)
 def reply(identifier:str, body:Reply, background_tasks:BackgroundTasks):
     read_task(identifier)
+    if body.action in {'memory_this_dialogue', 'memory_update'}:
+        if not lab.enabled() or not body.prompt_id or body.message is not None:
+            raise HTTPException(422, detail='请确认当前对话中的一条个人记忆冲突。')
+        dialogue_memory.reply(identifier, body.prompt_id, update=body.action == 'memory_update')
+        return {'task_id':identifier}
     with tasks.connection() as db:
         db.execute('BEGIN IMMEDIATE')
         value = json.loads(db.execute('SELECT payload FROM tasks WHERE id=?',(identifier,)).fetchone()[0])
@@ -195,7 +245,10 @@ def reply(identifier:str, body:Reply, background_tasks:BackgroundTasks):
             run['pending'] = None
         run['status'] = 'queued'
         value.update(status='queued',error=None,stage='等待继续研究',updated_at=tasks.now())
+        value['memory_check_pending'] = lab.enabled()
         db.execute('UPDATE tasks SET payload=? WHERE id=?',(json.dumps(value,ensure_ascii=False),identifier))
+    if lab.enabled() and body.action == 'clarify':
+        dialogue_memory.remember_explicit(value)
     dispatch_task(background_tasks, worker,identifier)
     return {'task_id':identifier}
 
@@ -206,6 +259,8 @@ class Run:
         self.state = task['dialogue']
         self.bundle = task['runtime_bindings']
         self.memory = task.get('personal_memory')
+        self.memory_catalogue = task.get('personal_memory_catalogue')
+        self.memory_clock = task.get('personal_memory_clock')
         self.public_memory = task.get('lab_memory')
         self.sop = task.get('sop')
         definition = self.sop['definition'] if self.sop else {}
@@ -218,8 +273,16 @@ class Run:
     def check_context(self):
         if self.sop:
             lab_sops.check_fixed(self.sop)
-        return {'personal_memory':lab_memory.prompt_context(self.memory),
+        return {'personal_memory':lab_memory.personal_recall_context(self.memory),
                 'lab_memory':lab_memory.prompt_context(self.public_memory, public=True)}
+
+    def recall_personal(self, tag, intent, goal, window):
+        if self.memory_catalogue is None or self.state.get('personal_recall_stage') == tag:
+            return
+        self.memory = lab_memory.select_personal_recall(
+            self.memory_catalogue, intent['recall'], goal, intent['memory_terms'], window)
+        self.state['personal_recall_stage'] = tag
+        self.save('已判断本轮记忆需求', personal_memory=self.memory)
 
     def once(self, name, title, action):
         if name in self.state['steps']:
@@ -273,12 +336,17 @@ class Run:
     def model(self, operation, body):
         context = self.check_context()
         references = {}
-        if operation in {'dialogue', 'dialogue_answer'}:
+        if operation in {'dialogue', 'dialogue_memory_intent', 'dialogue_answer'}:
             supplied = {scope:notes for scope, notes in context.items() if notes}
+            if operation == 'dialogue_memory_intent':
+                supplied.pop('personal_memory', None)
+                body = {**body, 'memory_clock':{key:self.memory_clock[key] for key in ('local_date','timezone')}}
             body = {**body, **supplied}
             for scope, snapshot in (('personal_memory', self.memory), ('lab_memory', self.public_memory)):
                 if scope in supplied:
                     references[scope] = snapshot['entries']
+            if 'personal_memory' in supplied:
+                references.update(lab_memory.personal_usage(self.memory, supplied['personal_memory']))
         _, schema = protocol.CONTRACTS[operation]
         binding = runtime_bindings.restore(self.bundle,operation)
         prompt = binding.version.contract(operation)['prompt']
@@ -298,7 +366,13 @@ class Run:
         return parse_response(response,schema).model_dump()
 
     def plan(self, goal):
-        _, child = self.child(lambda q:research_plans.start_planning(research_plans.PlanRequest(goal=goal),q))
+        snapshot = self.memory if self.memory and self.memory['policy'] == lab_memory.RECALL_POLICY else None
+        request = research_plans.PlanRequest(goal=goal)
+        if snapshot and snapshot['entries']:
+            starter = lambda q:research_plans.start_planning_with_memory(request, q, snapshot)
+        else:
+            starter = lambda q:research_plans.start_planning(request, q)
+        _, child = self.child(starter)
         if child['status']!='succeeded':
             raise ChildStopped(child)
         return research_plans.get_plan(child['result_id'])
@@ -525,12 +599,33 @@ def run_research(run):
         terms=materials.terms_for({'terms':[]},original['plan'])
         return finish_research(run,'sop',{'deliverable':workflow},original,selected,terms,specific,len(specific))
     tag = 'clarified' if state.get('clarified') else 'initial'
-    intent = run.once(tag+'_intent','正在理解你的需求',lambda:run.model('dialogue',{'request':goal}))
+    operation = 'dialogue_memory_intent' if run.memory_catalogue is not None else 'dialogue'
+    intent = run.once(tag+'_intent','正在理解你的需求',lambda:run.model(operation,{'request':goal}))
+    mode = intent.get('recall')
+    window = None
+    if mode:
+        selection = intent['memory_time'] if mode != 'none' else {'period':'current'}
+        window = personal_memory.recall_time(selection, run.memory_clock)
+        if window is None:
+            question = '你想查哪个日期、时段或版本的个人记忆？可以回复「上周」、「上一版本」或具体日期。'
+            if not state.get('clarified'):
+                return run.ask('clarify', question)
+            return run.complete({'gaps':[question]}, partial=True)
+    if mode in {'status', 'original'}:
+        run.recall_personal(tag, intent, goal, window)
+        if run.memory['entries']:
+            message = '以下是匹配的个人记忆原话。' if mode == 'original' else '以下是匹配的进度记录。'
+        elif window['kind'] != 'current':
+            message = '没有找到这个时间或版本的可用记忆。'
+        else:
+            message = '没有匹配的个人记忆。可在新对话里补充事项名称。'
+        return run.complete({'memory_lookup':True, 'message':message})
     if intent['clarification']:
         question = protocol.CLARIFICATION_QUESTIONS[intent['clarification']]
         if not state.get('clarified'):
             return run.ask('clarify',question)
         return run.complete({'gaps':[question]},partial=True)
+    run.recall_personal(tag, intent, goal, window)
     original = run.once(tag+'_plan','正在制定研究计划',lambda:run.plan(goal))
     if state.get('plan_id') != original['id']:
         run.record_plan(original)
@@ -684,6 +779,7 @@ def claim(identifier):
             return None
         task['status'] = 'running'
         task['dialogue']['status'] = 'running'
+        task['memory_check_pending'] = personal_memory.COMPARE_OPERATION in task.get('runtime_bindings', {})
         task['started_at'] = task.get('started_at') or tasks.now()
         db.execute('UPDATE tasks SET payload=? WHERE id=?',(json.dumps(task,ensure_ascii=False),identifier))
     return task
@@ -743,3 +839,15 @@ def worker(identifier):
                     observe(current)
             except Exception as exc:
                 logger.warning('实验室灰度观测写入失败 task=%s error_type=%s',identifier,type(exc).__name__)
+        if lab.enabled():
+            try:
+                current = tasks.get_task(identifier)
+                if current.get('explicit_memory_write', {}).get('failed'):
+                    dialogue_memory.remember_explicit(current)
+                dialogue_memory.remember_automatically(current)
+            except Exception as exc:
+                logger.warning('对话记忆记录不可用 task=%s error_type=%s', identifier, type(exc).__name__)
+            try:
+                tasks.update_task(identifier, memory_check_pending=False)
+            except Exception as exc:
+                logger.warning('对话记忆检查状态未能写入 task=%s error_type=%s', identifier, type(exc).__name__)

@@ -40,6 +40,7 @@ onMounted(() => {
 function status(item: MemoryItem) {
   if (item.status === 'revoked') return '已撤回'
   if (item.status === 'disabled') return '已停用'
+  if (item.status === 'pending') return '待核对或确认'
   if (item.note.expires_at && Date.parse(item.note.expires_at) <= Date.now()) return '已过期'
   return '可供选用'
 }
@@ -100,7 +101,7 @@ async function revoke(item: MemoryItem) {
   <div class="page-heading">
     <div>
       <h1>个人记忆</h1>
-      <p>仅本人可见。新对话勾选「使用个人记忆」后，匹配的记录可以发送给当前配置的模型。</p>
+      <p>科研对话会自动筛选个人记忆，并保存你明确要求记住的信息。记忆仅本人可见。新对话勾选「使用个人记忆」后，匹配的记录供模型参考。</p>
     </div>
     <nav class="button-row" aria-label="记忆导航">
       <RouterLink to="/memory/lab">实验室公共记忆</RouterLink>
@@ -144,8 +145,8 @@ async function revoke(item: MemoryItem) {
       <p v-if="item.note.topics.length" class="muted">{{ item.note.topics.join(' · ') }}</p>
       <p v-if="item.note.expires_at" class="muted">有效至 {{ new Date(item.note.expires_at).toLocaleString() }}</p>
       <div v-if="item.status !== 'revoked'" class="button-row">
-        <el-button :disabled="busy || !!draft" @click="edit(item)">编辑</el-button>
-        <el-button :disabled="busy || !!draft" @click="toggle(item)">{{ item.status === 'disabled' ? '启用' : '停用' }}</el-button>
+        <el-button v-if="item.status !== 'pending'" :disabled="busy || !!draft" @click="edit(item)">编辑</el-button>
+        <el-button v-if="item.status !== 'pending'" :disabled="busy || !!draft" @click="toggle(item)">{{ item.status === 'disabled' ? '启用' : '停用' }}</el-button>
         <el-button type="danger" plain :disabled="busy || !!draft" @click="revoke(item)">撤回</el-button>
       </div>
     </article>

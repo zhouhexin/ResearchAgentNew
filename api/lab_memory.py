@@ -8,10 +8,12 @@ from typing import Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Query
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
-from sqlalchemy import and_, func, select
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
+from sqlalchemy import and_, func, select, tuple_
+from sqlalchemy.orm import aliased
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
+from agent import personal_memory
 from agent.runtime_snapshot import RuntimeUnavailable, fingerprint, safe_manifest
 from api.documents import evidence_payload
 from storage import lab
@@ -23,6 +25,8 @@ MAX_ENTRIES = 100
 MAX_SELECTED = 3
 CONTEXT_CHARACTERS = 2800
 POLICY = 'user-confirmed-memory-v1'
+LEGACY_RECALL_POLICY = 'on-demand-personal-memory-v2'
+RECALL_POLICY = 'temporal-personal-memory-v3'
 PUBLIC_POLICY = 'reviewed-lab-memory-v1'
 PUBLIC_MAX_SELECTED = 2
 PUBLIC_CONTEXT_CHARACTERS = 1800
@@ -66,6 +70,7 @@ class NoteFields(BaseModel):
 
 class Note(NoteFields):
     kind: Literal['preference', 'progress', 'hypothesis']
+    _brief: str | None = PrivateAttr(default=None)
 
 
 class PublicNote(NoteFields):
@@ -130,14 +135,18 @@ def serialized_note(note, *, allow_expired=False):
     if not allow_expired and note.expires_at and note.expires_at.timestamp() <= time():
         raise HTTPException(422, detail='有效期须晚于当前时间。')
     try:
-        return safe_manifest(note.model_dump(mode='json'))
+        payload = note.model_dump(mode='json')
+        if isinstance(note, Note):
+            payload['_brief'] = note._brief or fallback_brief(note.content)
+        return safe_manifest(payload)
     except ValueError:
         raise HTTPException(422, detail='记忆包含不能保存的敏感配置。') from None
 
 
 def projection(entry, revision):
     return {'id':entry.id, 'revision':revision.revision, 'status':entry.status,
-            'updated_at':entry.updated_at, 'note':revision.payload,
+            'updated_at':entry.updated_at,
+            'note':{key:value for key,value in revision.payload.items() if key not in {'_brief', '_access_epoch'}},
             'sha256':revision.content_sha256}
 
 
@@ -156,11 +165,163 @@ def expired(note, now):
     return bool(note['expires_at'] and datetime.fromisoformat(note['expires_at']).timestamp() <= now)
 
 
+def fallback_brief(content):
+    limit = personal_memory.BRIEF_CHARACTERS
+    if len(content) <= limit:
+        return content
+    # Legacy and manual notes can be recalled by title when no verified short text is available.
+    return ''
+
+
 def save_revision(db, entry, payload, revision_model=lab.MemoryRevision):
+    if revision_model is lab.MemoryRevision:
+        payload = {**payload, '_access_epoch':entry.access_epoch if entry.status == 'active' else 0}
     revision = revision_model(entry_id=entry.id, revision=entry.revision, payload=payload,
                               content_sha256=fingerprint(payload), created_at=entry.updated_at)
     db.add(revision)
     return revision
+
+
+def insert_note(db, actor, payload, identifier, action, *, status='active'):
+    now = time()
+    row = lab.MemoryEntry(id=identifier, owner_id=actor.id, status=status,
+                          revision=1, access_epoch=1, created_at=now, updated_at=now)
+    db.add(row)
+    db.flush()
+    audit(db, action, row.id, actor=f'member:{actor.id}')
+    return row, save_revision(db, row, payload)
+
+
+def capture_safe(text):
+    if '\x00' in text or personal_memory.SENSITIVE.search(text):
+        return False
+    try:
+        text.encode('utf-8')
+        safe_manifest(text)
+    except (ValueError, UnicodeEncodeError):
+        return False
+    return True
+
+
+def save_dialogue_notes(task_id, notes, *, explicit, compare=False, expected_active=None, activate=(),
+                        progress_updates=None):
+    """Keep repeated processing idempotent and leave edited or revoked history intact."""
+    from api import lab_dispatch
+    if not notes and not activate and not progress_updates:
+        return []
+    actor = owner()
+    prefix = personal_memory.EXPLICIT_PREFIX if explicit else personal_memory.AUTOMATIC_PREFIX
+    action = 'remember_dialogue_explicit' if explicit else 'remember_dialogue_automatic'
+    results = []
+    with transaction() as db:
+        member = db.get(lab.Member, actor.id, with_for_update=True)
+        if not member or not member.active:
+            raise MemoryUnavailable('当前账号无法写入个人记忆。')
+        if execution := lab_dispatch.EXECUTION.get():
+            lab_dispatch.leased(db, execution)
+        query = current_query(PERSONAL_MODELS, actor.id)
+        if expected_active is not None:
+            query = query.order_by(None).order_by(lab.MemoryEntry.id).with_for_update(of=lab.MemoryEntry)
+        prior = list(db.execute(query))
+        active = {(row.id, row.revision, revision.content_sha256) for row, revision in prior
+                  if row.status == 'active' and not expired(revision.payload, time())}
+        if expected_active is not None and set(active) != set(expected_active):
+            raise MemoryUnavailable('个人记忆已变化，此次自动写入已停止。')
+        status = 'pending' if explicit and compare and active else 'active'
+        known = {revision.payload['content'].strip():row.id for row, revision in reversed(prior)
+                 if not explicit or (row.id.startswith(prefix) and row.status == 'active'
+                                     and not expired(revision.payload, time()))}
+        count = sum(row.status != 'revoked' for row, _ in prior)
+        if not explicit:
+            for payload in db.scalars(select(lab.MemoryRevision.payload).join(lab.MemoryEntry)
+                                      .where(lab.MemoryEntry.owner_id == actor.id)):
+                known.setdefault(payload['content'].strip(), True)
+        if progress_updates:
+            notes = [*notes]
+            targets = {row.id:(row, revision) for row, revision in prior if row.id in progress_updates
+                       and row.id.startswith(personal_memory.AUTOMATIC_PREFIX)
+                       and (row.id, row.revision, revision.content_sha256) in active
+                       and revision.payload['kind'] == 'progress'}
+            revised = [row.id for row, _ in targets.values() if row.revision > 1]
+            manually_edited = set(db.scalars(select(lab.AuditEvent.target).where(
+                lab.AuditEvent.action == 'update_memory', lab.AuditEvent.target.in_(revised)))) if revised else set()
+            for identifier, (index, note) in progress_updates.items():
+                if identifier not in targets or identifier in manually_edited:
+                    notes.append((index, note))
+                    continue
+                if note.content in known:
+                    continue
+                row, revision = targets[identifier]
+                payload = serialized_note(note)
+                payload['topics'] = list(dict.fromkeys([*payload['topics'], *revision.payload['topics']]))[:5]
+                change(db, actor, row, 'active', payload, 'update_progress_from_dialogue')
+                known[payload['content']] = identifier
+                results.append(identifier)
+        for index, note in notes:
+            payload = serialized_note(note)
+            identifier = prefix + fingerprint([actor.id, task_id, index, note.model_dump(mode='json')])[:32]
+            if saved := db.get(lab.MemoryEntry, identifier):
+                if saved.owner_id == actor.id and saved.status in {'active', 'pending'}:
+                    results.append(identifier)
+                continue
+            if already := known.get(payload['content']):
+                if explicit:
+                    results.append(already)
+                continue
+            if not explicit and count >= MAX_ENTRIES:
+                break
+            insert_note(db, actor, payload, identifier, action, status=status)
+            known[payload['content']] = identifier
+            count += 1
+            results.append(identifier)
+        for row, revision in prior:
+            if row.id in activate and row.status == 'pending':
+                change(db, actor, row, 'active', revision.payload, 'remember_dialogue_explicit')
+    return list(dict.fromkeys(results))
+
+
+def dialogue_notes(identifiers):
+    actor = owner()
+    with transaction() as db:
+        return [projection(row, revision) for row, revision in db.execute(current_query(PERSONAL_MODELS, actor.id))
+                if (row.status == 'active' and not expired(revision.payload, time()))
+                or (row.status == 'pending' and row.id in identifiers)]
+
+
+def resolve_dialogue_conflict(task_id, proposal, *, update):
+    """Apply one owner decision against the exact versions shown in the dialogue."""
+    actor = owner()
+    note = serialized_note(Note.model_validate(proposal['note']))
+    pending_id = proposal.get('pending_id')
+    confirmed_id = personal_memory.EXPLICIT_PREFIX + fingerprint([actor.id, task_id, proposal['id']])[:32]
+    affected = {ref['id']:ref for ref in proposal['prior']}
+    rows = sorted(set(affected) | {pending_id or confirmed_id})
+    with transaction() as db:
+        entries = {row.id:row for row in db.scalars(select(lab.MemoryEntry).where(
+            lab.MemoryEntry.owner_id == actor.id, lab.MemoryEntry.id.in_(rows))
+            .order_by(lab.MemoryEntry.id).with_for_update())}
+        pending = entries.get(pending_id or confirmed_id)
+        if not update:
+            if pending_id and pending and pending.status == 'pending':
+                change(db, actor, pending, 'revoked', note, 'memory_only_this_dialogue')
+            return
+        if pending and pending.status == 'active':
+            return pending.id
+        if pending_id and (pending is None or pending.status != 'pending'):
+            raise HTTPException(409, detail='这条候选记忆已变化，请重新确认。')
+        for identifier, ref in affected.items():
+            entry = entries.get(identifier)
+            if not entry or entry.revision != ref['revision'] or entry.status != 'active':
+                raise HTTPException(409, detail='先前的长期记忆已变化，可选择仅在本次对话生效。')
+            revision = db.get(lab.MemoryRevision, (identifier, ref['revision']))
+            if (not revision or revision.content_sha256 != ref['sha256']
+                    or fingerprint(revision.payload) != ref['sha256'] or expired(revision.payload, time())):
+                raise HTTPException(409, detail='先前的长期记忆已变化，可选择仅在本次对话生效。')
+            change(db, actor, entry, 'disabled', revision.payload, 'memory_replaced_in_dialogue')
+        if pending:
+            change(db, actor, pending, 'active', note, 'memory_confirmed_in_dialogue')
+            return pending.id
+        return insert_note(db, actor, note, confirmed_id, 'memory_confirmed_in_dialogue')[0].id
 
 
 def load_owned_entry(db, identifier, expected_revision):
@@ -202,19 +363,15 @@ def create(body:Note):
             lab.MemoryEntry.owner_id == actor.id, lab.MemoryEntry.status != 'revoked'))
         if count >= MAX_ENTRIES:
             raise HTTPException(409, detail='个人记忆已达 100 条，请撤回不再使用的记录。')
-        now = time()
-        row = lab.MemoryEntry(id='memory_'+uuid4().hex, owner_id=actor.id, status='active',
-                              revision=1, access_epoch=1, created_at=now, updated_at=now)
-        db.add(row)
-        db.flush()
-        audit(db, 'create_memory', row.id, actor=f'member:{actor.id}')
-        return projection(row, save_revision(db, row, payload))
+        return projection(*insert_note(db, actor, payload, 'memory_'+uuid4().hex, 'create_memory'))
 
 
 @router.patch('/{identifier}')
 def update(identifier:str, body:EntryUpdate):
     with transaction() as db:
         actor, row = load_owned_entry(db, identifier, body.expected_revision)
+        if row.status == 'pending':
+            raise HTTPException(409, detail='请先回到科研对话确认这条候选记忆。')
         revision = change(db, actor, row, body.status,
                           serialized_note(body.note, allow_expired=body.status == 'disabled'), 'update_memory')
         return projection(row, revision)
@@ -396,6 +553,165 @@ def revoke_public(identifier:str, body:Revoke):
         return public_projection(db, entry, revision, actor, time())
 
 
+def capture_personal_catalogue():
+    actor = owner()
+    entry, revision = PERSONAL_MODELS
+    query = current_query(PERSONAL_MODELS, actor.id, 'active').with_only_columns(
+        entry.id, entry.revision, entry.access_epoch, revision.content_sha256.label('sha256'),
+        revision.payload['expires_at'].as_string().label('expires_at'))
+    now = time()
+    with transaction() as db:
+        return [{key:row[key] for key in ('id', 'revision', 'access_epoch', 'sha256')}
+                for row in db.execute(query).mappings() if not expired(row, now)]
+
+
+def recall_rows(db, refs, actor):
+    entry, revision = PERSONAL_MODELS
+    current = aliased(revision)
+    payload = revision.payload
+    query = select(entry.id, entry.status, entry.access_epoch, revision.revision,
+        revision.content_sha256.label('sha256'), revision.created_at.label('recorded_at'),
+        payload['kind'].as_string().label('kind'),
+        payload['title'].as_string().label('title'), payload['topics'].label('topics'),
+        payload['expires_at'].as_string().label('expires_at'),
+        current.payload['expires_at'].as_string().label('current_expires_at'),
+        func.coalesce(payload['_brief'].as_string(), func.substr(payload['content'].as_string(),
+            1, personal_memory.BRIEF_CHARACTERS + 1)).label('brief')).select_from(entry).join(
+        revision, revision.entry_id == entry.id).join(
+        current, and_(current.entry_id == entry.id, current.revision == entry.revision)).where(
+        entry.owner_id == actor.id, tuple_(entry.id, revision.revision).in_(
+            [(ref['id'], ref['revision']) for ref in refs]))
+    return {(row['id'], row['revision']):row for row in db.execute(query).mappings()}
+
+
+def historical_recall_refs(db, catalogue, actor, window):
+    entry, revision = PERSONAL_MODELS
+    head = aliased(revision)
+    # Use the head captured at submission and only revisions known to be active in the same access epoch.
+    # Old records with no revision access marker are provably active only in uninterrupted epoch 1.
+    query = select(entry.id, func.max(revision.revision).label('revision')).select_from(entry).join(
+        head, head.entry_id == entry.id).join(revision, revision.entry_id == entry.id).where(
+        entry.owner_id == actor.id, entry.status == 'active',
+        tuple_(entry.id, head.revision, head.content_sha256, entry.access_epoch).in_([
+            (ref['id'], ref['revision'], ref['sha256'], ref['access_epoch']) for ref in catalogue
+        ]),
+        func.coalesce(revision.payload['_access_epoch'].as_integer(), 1) == entry.access_epoch)
+    if window['kind'] == 'previous':
+        query = query.where(revision.revision < head.revision)
+    else:
+        query = query.where(revision.revision <= head.revision, revision.created_at < window['before'])
+    selected = query.group_by(entry.id).subquery()
+    versions = db.execute(select(revision.entry_id, revision.revision, revision.content_sha256).join(
+        selected, and_(selected.c.id == revision.entry_id, selected.c.revision == revision.revision)))
+    versions_by_id = {identifier:(number, sha) for identifier, number, sha in versions}
+    return [{**ref, 'revision':versions_by_id[ref['id']][0], 'sha256':versions_by_id[ref['id']][1]}
+            for ref in catalogue if ref['id'] in versions_by_id]
+
+
+def brief_context(row):
+    return {'kind':row['kind'], 'title':row['title'], 'content':fallback_brief(row['brief'])}
+
+
+def validate_recall_row(row, ref, now):
+    if not row or row['status'] != 'active' or row['access_epoch'] != ref['access_epoch']:
+        raise MemoryUnavailable('本轮固定的记忆已撤回或停用，请发起新任务。')
+    if (row['sha256'] != ref['sha256'] or expired(row, now)
+            or expired({'expires_at':row['current_expires_at']}, now)):
+        raise MemoryUnavailable('本轮固定的记忆已过期或无法读取，请发起新任务。')
+
+
+def select_personal_recall(catalogue, mode, message, terms, window):
+    snapshot = {'policy':RECALL_POLICY, 'context_characters':CONTEXT_CHARACTERS, 'mode':mode,
+                'time':window, 'entries':[]}
+    if mode == 'none' or not catalogue:
+        return snapshot
+    actor = owner()
+    query = message.casefold()
+    keywords = {term.strip().casefold() for term in terms if term.strip()}
+    scored = []
+    now = time()
+    with transaction() as db:
+        historical = window['kind'] != 'current'
+        if historical:
+            catalogue = historical_recall_refs(db, catalogue, actor, window)
+        if not catalogue:
+            return snapshot
+        rows = recall_rows(db, catalogue, actor)
+        needed_kind = {'preference':'preference', 'status':'progress'}.get(mode)
+        for ref in catalogue:
+            row = rows.get((ref['id'], ref['revision']))
+            if not row or (needed_kind and row['kind'] != needed_kind):
+                continue
+            topics = row['topics']
+            hits = sum(len(topic) for topic in topics if topic in query or topic in keywords)
+            title = row['title'].casefold()
+            hits += sum(len(term) for term in keywords if len(term) >= 2 and term in title)
+            if not hits and not (mode == 'preference' and not topics):
+                continue
+            context = brief_context(row)
+            if not all(capture_safe(value) for value in (context['title'], context['content'])):
+                continue
+            if historical and expired(row, now):
+                continue
+            scored.append((hits, ref['id'].startswith(personal_memory.EXPLICIT_PREFIX), ref, row, context))
+    scored.sort(key=lambda item:item[:2], reverse=True)
+    seen, notes = set(), []
+    for _, _, ref, row, note in scored:
+        key = (note['kind'], note['title'].casefold())
+        if key in seen or len(dumps([*notes, note], ensure_ascii=False)) > CONTEXT_CHARACTERS:
+            continue
+        validate_recall_row(row, ref, now)
+        snapshot['entries'].append({**ref, 'kind':row['kind'], 'recorded_at':row['recorded_at'],
+                                    'brief_sha256':fingerprint(note)})
+        seen.add(key)
+        notes.append(note)
+        if len(notes) == MAX_SELECTED:
+            break
+    return snapshot
+
+
+def personal_recall_context(snapshot, *, original=False, preview=False):
+    if not snapshot or not snapshot['entries']:
+        return []
+    if snapshot['policy'] not in {RECALL_POLICY, LEGACY_RECALL_POLICY}:
+        return prompt_context(snapshot)
+    if original:
+        if snapshot['mode'] not in {'original', 'status'}:
+            raise MemoryUnavailable('本轮没有原话查阅请求。')
+        return prompt_context({**snapshot, 'policy':POLICY})
+    if snapshot['mode'] == 'original':
+        return []
+    if snapshot['mode'] == 'status' and not preview:
+        return []
+    actor = owner()
+    now = time()
+    refs = snapshot['entries']
+    with transaction() as db:
+        rows = recall_rows(db, refs, actor)
+        notes = []
+        for ref in refs:
+            row = rows.get((ref['id'], ref['revision']))
+            validate_recall_row(row, ref, now)
+            note = brief_context(row)
+            if (fingerprint(note) != ref['brief_sha256']
+                    or ('recorded_at' in ref and row['recorded_at'] != ref['recorded_at'])):
+                raise MemoryUnavailable('本轮记忆摘要已变化，请发起新任务。')
+            if not preview and snapshot.get('time', {}).get('kind') in {'as_of', 'previous'}:
+                note.update(recorded_at=ref['recorded_at'], memory_time=snapshot['time'])
+            notes.append(note)
+    if len(dumps(notes, ensure_ascii=False)) > snapshot['context_characters']:
+        raise MemoryUnavailable('本轮记忆超过固定上下文预算，请发起新任务。')
+    return notes
+
+
+def personal_usage(snapshot, notes):
+    from langchain_core.messages.utils import count_tokens_approximately
+    return {'personal_memory':snapshot['entries'],
+            'personal_memory_input_tokens_estimate':count_tokens_approximately([
+                ('human', dumps({'personal_memory':notes}, ensure_ascii=False))
+            ])}
+
+
 def freeze(message, *, public=False):
     actor = owner()
     models = PUBLIC_MODELS if public else PERSONAL_MODELS
@@ -417,7 +733,8 @@ def freeze(message, *, public=False):
             reference = {'id':entry.id, 'revision':revision.revision, 'sha256':revision.content_sha256,
                          'access_epoch':entry.access_epoch, 'kind':note['kind']}
             candidates.append((sum(hits), context, reference))
-    candidates.sort(key=lambda candidate:candidate[0], reverse=True)
+    candidates.sort(key=lambda candidate:(
+        not public and candidate[2]['id'].startswith(personal_memory.EXPLICIT_PREFIX), candidate[0]), reverse=True)
     refs = []
     notes = []
     used = set()
@@ -462,6 +779,7 @@ def prompt_context(snapshot, *, public=False):
             if (not revision or not current
                     or revision.content_sha256 != reference['sha256']
                     or fingerprint(revision.payload) != reference['sha256']
+                    or ('recorded_at' in reference and revision.created_at != reference['recorded_at'])
                     or expired(revision.payload, now) or expired(current.payload, now)):
                 raise MemoryUnavailable('本轮固定的记忆已过期或无法读取，请发起新任务。')
             if public and not source_current(db, revision.payload):

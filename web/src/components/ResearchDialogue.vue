@@ -4,7 +4,7 @@ import {useRoute, useRouter} from 'vue-router'
 import {ElMessageBox} from 'element-plus'
 import {api, mode} from '../api'
 import {session} from '../api/session'
-import type {DialogueEvidence, DialogueReply, DialogueRun} from '../types/dialogue'
+import type {DialogueEvidence, DialogueMemoryText, DialogueReply, DialogueRun} from '../types/dialogue'
 import type {MemorySnapshot} from '../types/memory'
 import EvidenceCitation from './EvidenceCitation.vue'
 
@@ -21,6 +21,9 @@ const sending = ref(false)
 const contributing = ref(false)
 const contributionNotice = ref('')
 const loading = ref(false)
+const expandedMemory = ref<DialogueMemoryText[] | null>(null)
+const loadingMemory = ref(false)
+const memoryError = ref('')
 const runId = computed(() => typeof route.query.runId === 'string' ? route.query.runId : '')
 const workflow = computed(() => session.enabled && typeof route.query.sop === 'string' ? {
   id:route.query.sop, revision:Number(route.query.revision), preview:route.query.preview === '1',
@@ -28,6 +31,7 @@ const workflow = computed(() => session.enabled && typeof route.query.sop === 's
 } : undefined)
 const waiting = computed(() => run.value?.pending)
 const result = computed(() => run.value?.result)
+const lookupNotes = computed(() => expandedMemory.value ?? run.value?.memory_summaries ?? run.value?.memory_originals)
 const active = computed(() => run.value?.status === 'queued' || run.value?.status === 'running')
 const minimum = computed(() => waiting.value?.kind === 'clarify' ? 1 : 2)
 const editable = computed(() => !runId.value || waiting.value?.kind === 'clarify')
@@ -41,7 +45,32 @@ function showError(cause: unknown) {
 
 function memoryUsage(snapshot: MemorySnapshot, operations?: string[]) {
   const count = snapshot.entries.length
+  if (snapshot.mode === 'none') return '本轮无需读取'
+  if (snapshot.mode === 'original' && count) return `已定位 ${count} 条原话`
   return count ? `${operations?.length ? '已用于本轮' : '本轮已固定'} ${count} 条` : '本轮没有匹配的记录'
+}
+
+function recordedDate(seconds: number, timeZone?: string) {
+  return new Intl.DateTimeFormat('zh-CN', {dateStyle:'medium', timeZone}).format(seconds * 1000)
+}
+
+async function toggleMemoryOriginals() {
+  if (expandedMemory.value) {
+    expandedMemory.value = null
+    return
+  }
+  const id = runId.value
+  const revision = generation
+  loadingMemory.value = true
+  memoryError.value = ''
+  try {
+    const response = await api.dialogueMemoryOriginals(id)
+    if (revision === generation) expandedMemory.value = response.items
+  } catch (cause) {
+    if (revision === generation) memoryError.value = cause instanceof Error ? cause.message : '暂时无法展开原话。'
+  } finally {
+    if (revision === generation) loadingMemory.value = false
+  }
 }
 
 async function load(id: string, revision: number) {
@@ -49,12 +78,15 @@ async function load(id: string, revision: number) {
     const value = await api.dialogueRun(id)
     if (revision !== generation) return
     run.value = value
+    if (value.memory_lookup_error) expandedMemory.value = null
     error.value = ''
-    if (active.value) timer = setTimeout(() => void load(id, revision), 1800)
+    clearTimeout(timer)
+    if (active.value || value.memory_check_pending) timer = setTimeout(() => void load(id, revision), 1800)
   } catch (cause) {
     if (revision !== generation) return
     showError(cause)
-    if (active.value) timer = setTimeout(() => void load(id, revision), 3500)
+    clearTimeout(timer)
+    if (active.value || run.value?.memory_check_pending) timer = setTimeout(() => void load(id, revision), 3500)
   } finally {
     if (revision === generation) loading.value = false
   }
@@ -64,6 +96,9 @@ watch(runId, (id) => {
   generation++
   clearTimeout(timer)
   run.value = undefined
+  expandedMemory.value = null
+  loadingMemory.value = false
+  memoryError.value = ''
   error.value = ''
   contributionNotice.value = ''
   loading.value = Boolean(id && !isDemo)
@@ -86,16 +121,16 @@ function citation(source?: DialogueEvidence) {
   }
 }
 
-async function reply(action: DialogueReply['action'], message?: string) {
+async function reply(action: DialogueReply['action'], message?: string, memoryId?: string) {
   if (sending.value || !run.value) return
   const id = run.value.id
   const revision = generation
   sending.value = true
   error.value = ''
   try {
-    await api.replyDialogue(id, {action, prompt_id: waiting.value?.id, message})
+    await api.replyDialogue(id, {action, prompt_id: memoryId ?? waiting.value?.id, message})
     if (revision !== generation) return
-    input.value = ''
+    if (!memoryId) input.value = ''
     await load(id, revision)
   } catch (cause) {
     if (revision === generation) showError(cause)
@@ -189,7 +224,25 @@ async function authorizeEvaluation() {
     <el-button v-if="error && runId && !run" @click="load(runId, generation)">重新读取</el-button>
     <el-button v-if="run?.can_resume" :loading="sending" @click="reply('resume')">继续已保存的任务</el-button>
 
-    <article v-if="result && run && ['partial', 'succeeded', 'failed'].includes(run.status)" class="dialogue-result">
+    <article v-if="result?.memory_lookup && run" class="dialogue-result">
+      <h2>个人记忆</h2>
+      <p v-if="run.personal_memory?.time?.kind === 'as_of'">截至 {{ run.personal_memory.time.date }} 的记录</p>
+      <p v-else-if="run.personal_memory?.time?.kind === 'previous'">上一版本</p>
+      <p role="status">{{ run.memory_lookup_error || run.memory_originals_error || result.message }}</p>
+      <div v-for="(note, index) in lookupNotes" :key="index">
+        <h3>{{ note.title }}</h3>
+        <p v-if="run.personal_memory?.entries[index]?.recorded_at !== undefined" class="muted">
+          第 {{ run.personal_memory.entries[index].revision }} 版 ·
+          记录于 {{ recordedDate(run.personal_memory.entries[index].recorded_at!, run.personal_memory.time?.timezone) }}
+        </p>
+        <p class="memory-note-content">{{ note.content || '原话可展开查看。' }}</p>
+      </div>
+      <el-button v-if="run.memory_summaries?.length" :loading="loadingMemory" @click="toggleMemoryOriginals">
+        {{ expandedMemory ? '收起原话' : '展开原话' }}
+      </el-button>
+      <p v-if="memoryError" role="alert">{{ memoryError }}</p>
+    </article>
+    <article v-else-if="result && run && ['partial', 'succeeded', 'failed'].includes(run.status)" class="dialogue-result">
       <h2>{{ run.status === 'succeeded' ? '研究结果' : '已核验的阶段结果' }}</h2>
       <p v-for="(claim, index) in result.claims" :key="index">
         {{ claim.statement }}
@@ -208,6 +261,21 @@ async function authorizeEvaluation() {
       </div>
     </article>
 
+    <template v-for="conflict in run?.memory_conflicts" :key="conflict.id">
+      <div class="turn assistant">
+        <p>{{ conflict.question }}</p>
+        <p>本次输入 · {{ conflict.incoming }}</p>
+        <p v-for="(previous, index) in conflict.previous" :key="index">长期记忆 · {{ previous }}</p>
+        <div v-if="!conflict.decision" class="dialogue-actions">
+          <el-button type="primary" :disabled="sending" @click="reply('memory_this_dialogue', undefined, conflict.id)">仅本次生效</el-button>
+          <el-button :disabled="sending" @click="reply('memory_update', undefined, conflict.id)">更新长期记忆</el-button>
+        </div>
+      </div>
+      <div v-if="conflict.decision" class="turn user">
+        <p>{{ conflict.decision === 'update' ? '更新长期记忆。' : '仅在本次对话生效。' }}</p>
+      </div>
+    </template>
+
     <form v-if="editable && !isDemo" class="composer panel" @submit.prevent="submit">
       <label v-if="workflow && !runId" class="sop-papers">文献库论文编号
         <input v-model="paperIds" placeholder="例如 P23，P24" required @input="requestId = undefined" />
@@ -216,6 +284,7 @@ async function authorizeEvaluation() {
       <textarea id="research-message" v-model="input" :maxlength="waiting ? 1000 : 4500" rows="3"
                 :placeholder="waiting ? '补充关键信息…' : '例如：比较文献库中关于单目深度估计的论文，说明各方法的适用条件。'"
                 @input="requestId = undefined" @keydown.meta.enter.prevent="submit" @keydown.ctrl.enter.prevent="submit" />
+      <small v-if="session.enabled" class="muted">可用「请记住：」标出必须保存到个人记忆的信息。</small>
       <div class="composer-actions">
         <div v-if="session.enabled && !runId && !workflow" class="memory-control">
           <label><input id="use-personal-memory" v-model="useMemory" type="checkbox" :disabled="sending" @change="requestId = undefined" /> 使用个人记忆</label>
@@ -236,13 +305,19 @@ async function authorizeEvaluation() {
         <p>模型调用 {{ run.calls_used }} / {{ run.budget.max_calls }} · {{ run.stage }}</p>
         <p v-if="run.sop">{{ run.sop.definition.title }} · 第 {{ run.sop.revision }} 版{{ run.sop.preview ? ' · 候选试跑' : '' }}</p>
         <p v-if="run.sop">任务编号 <code>{{ run.id }}</code></p>
-        <p v-if="run.personal_memory">个人记忆 · {{ memoryUsage(run.personal_memory, run.memory_operations) }}</p>
+        <p v-if="run.personal_memory">个人记忆 · {{ memoryUsage(run.personal_memory, run.memory_operations) }}
+          <span v-if="run.memory_input_tokens_estimate"> · 约 {{ run.memory_input_tokens_estimate }} 输入 Token</span>
+        </p>
+        <p v-if="run.explicit_memory_write?.ids.length">已保留 {{ run.explicit_memory_write.ids.length }} 条重点记忆 · <RouterLink to="/memory">查看个人记忆</RouterLink></p>
+        <p v-if="run.explicit_memory_write?.pending_ids?.length">其中 {{ run.explicit_memory_write.pending_ids.length }} 条正在核对或待确认。</p>
+        <p v-if="run.explicit_memory_write?.failed" role="status">重点记忆暂未保存，请留意个人记忆列表。</p>
+        <p v-if="run.explicit_memory_write?.withheld" role="status">含凭据信息的重点内容已跳过。</p>
         <p v-if="run.lab_memory">实验室公共记忆 · {{ memoryUsage(run.lab_memory, run.lab_memory_operations) }}</p>
         <div class="dialogue-actions">
           <RouterLink v-if="run.plan_id" :to="{path:'/agent',query:{planId:run.plan_id,runId:run.id}}">查看研究计划</RouterLink>
           <RouterLink to="/tasks">查看任务记录</RouterLink>
           <button v-if="session.enabled && !run.sop && ['succeeded','partial','failed'].includes(run.status)
-                  && !run.personal_memory?.entries.length && !run.lab_memory?.entries.length"
+                  && !result?.memory_lookup && !run.personal_memory?.entries.length && !run.lab_memory?.entries.length"
                   class="text-link" type="button" :disabled="contributing" @click="authorizeEvaluation">授权用于评测</button>
         </div>
         <p v-if="contributionNotice" role="status">{{ contributionNotice }}</p>
@@ -275,6 +350,7 @@ async function authorizeEvaluation() {
 .dialogue-result { padding: 18px 0 4px; border-top: 1px solid var(--rp-border); overflow-wrap: anywhere; }
 .dialogue-result h3 { margin-bottom: 6px; }
 .dialogue-result li { margin-bottom: 7px; }
+.memory-note-content { white-space: pre-wrap; }
 .dialogue-footer { display: flex; align-items: start; justify-content: space-between; gap: 12px; font-size: 13px; color: var(--rp-muted); }
 .dialogue-footer summary { cursor: pointer; }
 .dialogue-footer p { margin: 8px 0; }

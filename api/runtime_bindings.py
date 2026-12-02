@@ -8,7 +8,7 @@ import os
 from fastapi import HTTPException
 from sqlalchemy.exc import SQLAlchemyError
 
-from agent import dialogue_protocol
+from agent import dialogue_protocol, personal_memory
 from agent.agent_version import AgentVersion
 from agent.runtime_snapshot import RuntimeSnapshot, RuntimeUnavailable, canonical, capture_runtime, resolve_runtime
 from api.analysis_runtime import RuntimeStorageUnavailable
@@ -22,6 +22,8 @@ OPERATIONS = {'planning': 'research', 'search': 'research', 'analysis': 'analysi
 DEFAULT_OPERATIONS = tuple(OPERATIONS)
 OPERATIONS.update({name:'review' if name == 'dialogue_verify' else 'research'
                    for name in dialogue_protocol.CONTRACTS})
+OPERATIONS[personal_memory.OPERATION] = 'research'
+OPERATIONS[personal_memory.COMPARE_OPERATION] = 'research'
 
 def enabled():
     from storage import lab
@@ -34,6 +36,10 @@ def enabled():
 
 
 def contracts(operation, answer_strategy=None, answer_skills=None):
+    if operation == personal_memory.OPERATION:
+        return {operation: {'prompt':personal_memory.PROMPT, 'schema':personal_memory.MemorySelections.model_json_schema()}}
+    if operation == personal_memory.COMPARE_OPERATION:
+        return {operation: {'prompt':personal_memory.COMPARE_PROMPT, 'schema':personal_memory.MemoryMatches.model_json_schema()}}
     from agent import paper_analyzer, research_planner, research_search, claim_reference_verifier, question_coverage
     from review import questions, synthesis
     from review import report_review
@@ -80,6 +86,8 @@ def capture_bundle(operations=None, *, answer_release=None, answer_skills=None):
     common = model_settings()
     max_chars, batch_retries = batch_settings()
     settings = {operation: dict(common) for operation in OPERATIONS}
+    settings[personal_memory.OPERATION].update(timeout=min(common['timeout'], 15), retries=0, output_tokens=1800)
+    settings[personal_memory.COMPARE_OPERATION].update(timeout=min(common['timeout'], 15), retries=0, output_tokens=1200)
     settings['planning']['output_tokens'] = _positive('RESEARCH_PLAN_MAX_OUTPUT_TOKENS', 6000)
     settings['search']['output_tokens'] = 6000
     settings['claim_review'].update(output_tokens=_positive('CLAIM_REVIEW_MAX_OUTPUT_TOKENS', 2000),

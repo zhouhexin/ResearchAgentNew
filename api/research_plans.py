@@ -19,7 +19,8 @@ from agent.research_planner import (PLAN_VERSION, PLANNING_PROMPT, ResearchPlan,
                                     build_planning_graph, planning_capabilities, validate_research_plan)
 from api.analyses import model_settings
 from api.tasks import connection, create_task, now, update_task
-from api import tasks, runtime_bindings, provenance
+from api import lab_memory, tasks, runtime_bindings, provenance
+from agent.dialogue_budget import MEMORY_REFERENCES
 from agent.runtime_snapshot import RuntimeUnavailable
 
 router = APIRouter(prefix='/api/v1/agent/plans', tags=['研究目标与计划'])
@@ -93,11 +94,19 @@ def run_planning(task_id, goal, settings, today):
         binding = runtime_bindings.for_task(task_id, 'planning')
         if binding:
             settings = binding.settings
-        with (binding.llm() if binding else analysis_llm(read_timeout=settings['timeout'], retries=settings['retries'], trust_env=True,
-                          max_output_tokens=settings['output_tokens'])) as llm:
-            graph = build_planning_graph(llm, method=settings['method'], today=today,
-                                         progress=lambda **event: update_task(task_id, **event))
-            result = graph.invoke({'goal': goal}, config={'recursion_limit': 5})
+        snapshot = tasks.get_task(task_id).get('planning_memory')
+        notes = lab_memory.personal_recall_context(snapshot)
+        token = MEMORY_REFERENCES.set(lab_memory.personal_usage(snapshot, notes) if notes else None)
+        try:
+            with (binding.llm() if binding else analysis_llm(read_timeout=settings['timeout'], retries=settings['retries'], trust_env=True,
+                              max_output_tokens=settings['output_tokens'])) as llm:
+                graph = build_planning_graph(llm, method=settings['method'], today=today,
+                                             progress=lambda **event: update_task(task_id, **event))
+                result = graph.invoke({'goal':goal, 'personal_memory':notes}, config={'recursion_limit': 5})
+        finally:
+            MEMORY_REFERENCES.reset(token)
+        if notes:
+            lab_memory.personal_recall_context(snapshot)
         complete_plan(task_id, goal, result['plan'], today)
     except Exception as exc:
         diagnostic, retryable = None, True
@@ -131,6 +140,10 @@ def run_planning(task_id, goal, settings, today):
 
 @router.post('', status_code=202)
 def start_planning(body: PlanRequest, background_tasks: BackgroundTasks):
+    return start_planning_with_memory(body, background_tasks, None)
+
+
+def start_planning_with_memory(body: PlanRequest, background_tasks: BackgroundTasks, memory):
     goal = body.goal.strip()
     if len(goal) < 2:
         raise HTTPException(422, detail='请描述希望研究的主题与目标。')
@@ -140,6 +153,8 @@ def start_planning(body: PlanRequest, background_tasks: BackgroundTasks):
             raise HTTPException(422, detail='只能继续同一研究目标的规划任务。')
         if previous and not previous.get('runtime_bindings') and runtime_bindings.enabled():
             raise RuntimeUnavailable('历史规划任务没有运行快照，请明确新建规划任务。')
+        if previous:
+            memory = previous.get('planning_memory')
         bundle = runtime_bindings.bundle_for(previous)
         binding = runtime_bindings.restore(bundle, 'planning') if bundle else None
         settings, today = dict(binding.settings) if binding else model_settings(), date.today()
@@ -152,14 +167,18 @@ def start_planning(body: PlanRequest, background_tasks: BackgroundTasks):
             raise ValueError('RESEARCH_PLAN_MAX_OUTPUT_TOKENS 必须为正整数') from None
         if settings['output_tokens'] < 1:
             raise ValueError('RESEARCH_PLAN_MAX_OUTPUT_TOKENS 必须为正整数')
-        key = hashlib.sha256(json.dumps([goal, today.isoformat(), binding.metadata if binding else [model_name(), model_endpoint()], settings['method'],
-                                        PLAN_VERSION, PLANNING_PROMPT, ResearchPlan.model_json_schema(), settings['output_tokens']], ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+        key_parts = [goal, today.isoformat(), binding.metadata if binding else [model_name(), model_endpoint()], settings['method'],
+                     PLAN_VERSION, PLANNING_PROMPT, ResearchPlan.model_json_schema(), settings['output_tokens']]
+        if memory:
+            key_parts.append(memory)
+        key = hashlib.sha256(json.dumps(key_parts, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
         task = create_task(task_type='research_planning', stage='等待理解研究目标并制定计划', deduplicate=True, dedup_key=key,
                            metadata={**(provenance.fields(previous) if previous else {}),
                                      'research_goal': goal, 'planning_date': today.isoformat(),
                                      'model_name': binding.runtime.model if binding else model_name(),
                                      'http_backend': binding.runtime.backend if binding else model_http_backend(),
                                      'read_timeout': settings['timeout'], **runtime_bindings.metadata(bundle, 'planning'),
+                                     **({'planning_memory':memory} if memory else {}),
                                      **({'resumed_from_task_id': previous['id']} if previous else {})})
         if not task.get('_reused'):
             dispatch_task(background_tasks, run_planning, task['id'], goal, settings, today)
