@@ -3,7 +3,7 @@ import hashlib
 import os
 import re
 
-from sqlalchemy import exists, or_, select
+from sqlalchemy import exists, func, or_, select, tuple_
 from sqlalchemy.exc import SQLAlchemyError
 
 from agent.runtime_snapshot import RuntimeUnavailable
@@ -29,6 +29,23 @@ def terms_for(intent, plan):
 def match_terms(column, terms):
     return or_(*(column.contains(term, autoescape=True) if column is DocumentChunkRecord.text
                  else column.icontains(term, autoescape=True) for term in terms))
+
+
+def library_documents(session, paper_ids, analyses, *, fixed_text):
+    doc = PaperDocumentRecord
+    pinned = [(paper_id, analysis['document']['id']) for paper_id, analysis in analyses.items()]
+    defaults = [paper_id for paper_id in paper_ids if paper_id not in analyses]
+    latest = select(doc.id.label('document_id'), func.row_number().over(
+        partition_by=doc.paper_id, order_by=((doc.source_type=='pdf').desc(),doc.id.desc())).label('position')
+    ).where(doc.paper_id.in_(defaults)).subquery()
+    has_chunks = exists(select(DocumentChunkRecord.id).where(DocumentChunkRecord.document_id == doc.id))
+    fields = [doc.paper_id, doc.id, doc.content_sha256]
+    if fixed_text:
+        fields.append(doc.content)
+    rows = session.execute(select(*fields).where(
+        or_(tuple_(doc.paper_id,doc.id).in_(pinned), doc.id.in_(select(latest.c.document_id).where(latest.c.position == 1))),
+        has_chunks))
+    return {row.paper_id:row for row in rows}
 
 
 def library(scope, terms, explicit_ids, *, fixed_text=False):
@@ -71,17 +88,19 @@ def library(scope, terms, explicit_ids, *, fixed_text=False):
                 stmt = stmt.order_by(match_terms(PaperRecord.title,terms).desc(),
                                      match_terms(PaperRecord.abstract,terms).desc())
             records = session.scalars(stmt.order_by(PaperRecord.id.desc()).limit(40)).all()
+            if not records:
+                return []
+            paper_ids = [paper.id for paper in records]
+            analyses = {}
+            for analysis in with_current_state(load_results(paper_ids=paper_ids),session):
+                if analysis['is_current']:
+                    analyses.setdefault(analysis['paper']['id'], analysis)
+            documents_by_paper = library_documents(session, paper_ids, analyses, fixed_text=fixed_text)
             result = []
             for paper in records:
-                versions = with_current_state(load_results(paper.id),session)
-                analysis = next((row for row in versions if row['is_current']),None)
-                selected = select(PaperDocumentRecord).where(PaperDocumentRecord.paper_id==paper.id)
-                if analysis:
-                    selected = selected.where(PaperDocumentRecord.id==analysis['document']['id'])
-                document = session.scalar(selected.order_by((PaperDocumentRecord.source_type=='pdf').desc(),
-                    PaperDocumentRecord.id.desc()).limit(1))
-                if document is not None and session.scalar(select(exists(select(DocumentChunkRecord.id).where(
-                        DocumentChunkRecord.document_id == document.id)))):
+                analysis = analyses.get(paper.id)
+                document = documents_by_paper.get(paper.id)
+                if document is not None:
                     row={'paper_id':paper.id,'title':paper.title,'year':paper.year,
                         'abstract':(paper.abstract or '')[:850],'analysis_id':analysis['id'] if analysis else None,
                         'document_id':document.id,'document_sha256':document.content_sha256}

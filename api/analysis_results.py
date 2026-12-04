@@ -41,16 +41,22 @@ def load_archived_analyses(*, paper_id=None, analysis_id=None):
                 for raw, missing in db.execute(query, params)]
 
 
-def load_results(paper_id=None):
+def load_results(paper_id=None, *, paper_ids=None):
+    filters, params = '', ()
+    if paper_ids is not None:
+        paper_ids = tuple(dict.fromkeys(paper_ids))
+        if not paper_ids:
+            return []
+        placeholders = ','.join('?' for _ in paper_ids)
+        filters, params = f' WHERE paper_id IN ({placeholders})', paper_ids
+    elif paper_id is not None:
+        filters, params = ' WHERE paper_id=?', (paper_id,)
     with connection() as db:
         initialize(db)
-        if paper_id is None:
-            rows = db.execute('SELECT payload FROM analyses ORDER BY created_at DESC, id DESC').fetchall()
-        else:
-            rows = db.execute('SELECT payload FROM analyses WHERE paper_id=? ORDER BY created_at DESC, id DESC', (paper_id,)).fetchall()
+        rows = db.execute('SELECT payload FROM analyses' + filters + ' ORDER BY created_at DESC, id DESC', params).fetchall()
     own = [json.loads(row[0]) for row in rows]
     unavailable = unavailable_shared(key for value in own for key in shared_dependencies(value))
-    by_id = {value['id']:value for value in load_shared(paper_id=paper_id)}
+    by_id = {value['id']:value for value in load_shared(paper_id=paper_id, paper_ids=paper_ids)}
     by_id.update({value['id']:value for value in own if not shared_dependencies(value) & unavailable})
     return sorted(by_id.values(), key=lambda value: (value['created_at'], value['id']), reverse=True)
 
@@ -100,14 +106,23 @@ def complete_analysis(task_id, payload):
     return payload
 
 
+def lookup_source_columns(session, columns, identifier, values):
+    ids = list(values)
+    for offset in range(0, len(ids), 500):
+        yield from session.execute(select(*columns).where(identifier.in_(ids[offset:offset+500])))
+
+
 def with_current_state(payloads, session):
     """原文哈希和所读片段编号均未改变时，报告才算当前可用。"""
     if not payloads:
         return []
     document_ids = {p['document']['id'] for p in payloads}
-    documents = {d.id: d for d in session.scalars(select(PaperDocumentRecord).where(PaperDocumentRecord.id.in_(document_ids)))}
+    doc = PaperDocumentRecord
+    chunk = DocumentChunkRecord
+    documents = {row.id:row for row in lookup_source_columns(session, (doc.id,doc.paper_id,doc.content_sha256),
+                                                               doc.id, document_ids)}
     evidence_ids = {int(e[1:]) for p in payloads for e in p.get('selected_evidence_ids', p['evidence_index']) if re.fullmatch(r'E[1-9][0-9]*', e)}
-    chunks = dict(session.execute(select(DocumentChunkRecord.id, DocumentChunkRecord.document_id).where(DocumentChunkRecord.id.in_(evidence_ids))).all()) if evidence_ids else {}
+    chunks = dict(lookup_source_columns(session, (chunk.id,chunk.document_id), chunk.id, evidence_ids))
     results = []
     for payload in payloads:
         document = documents.get(payload['document']['id'])

@@ -103,8 +103,8 @@ def test_two_members_share_library_and_run_tools_with_private_results(lab_http):
         own_ids = {t['id'] for t in member.get('/api/v1/tasks').json()['items']}
         assert identifier in own_ids
         assert (id_b if identifier == id_a else id_a) not in own_ids
-    assert len([schema for _, schema, _ in state['requests'] if schema != 'MemorySelections']) == 8
-    assert len([schema for _, schema, _ in state['requests'] if schema == 'MemorySelections']) == 2
+    assert len(state['requests']) == 8
+    assert not {'MemorySelections','MemoryMatches'} & {schema for _, schema, _ in state['requests']}
     assert a.get('/api/v1/evaluation/capabilities').status_code == 404
 
 
@@ -438,6 +438,9 @@ def test_shared_analysis_is_reused_and_revoked_across_member_workspaces(lab_http
     assert b.get('/api/v1/tasks/' + original['id']).status_code == 404
 
     who = lab.Actor(ids['bravo'], 'bravo', 'member')
+    with lab.scope(who):
+        selected = dialogue_runs.materials.library({}, [], [1,2])
+    assert {row['paper_id']:row['analysis_id'] for row in selected} == {1:shared_id,2:own['result_id']}
     plan = proposal()
     plan['steps'] = [dict(number=index, action=action, title=action, purpose='从文献库选文',
         inputs=['已有材料'], outputs=['结构化结果'], depends_on=[index-1] if index>1 else [])
@@ -489,6 +492,9 @@ def test_shared_analysis_is_reused_and_revoked_across_member_workspaces(lab_http
     assert b.post(sharing_path+'/revoke', headers=headers_b, json={'share_id':shared_id}).status_code == 404
     revoked = a.post(sharing_path+'/revoke', headers=headers_a, json={'share_id':shared_id})
     assert revoked.status_code == 200, revoked.text
+    with lab.scope(who):
+        selected = dialogue_runs.materials.library({}, [], [1,2])
+    assert {row['paper_id']:row['analysis_id'] for row in selected} == {1:None,2:own['result_id']}
     assert b.get(shared_path).status_code == 404
     assert b.get(export_path).status_code == 404
     assert a.get(shared_report).status_code == 404

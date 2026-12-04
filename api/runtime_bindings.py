@@ -20,7 +20,7 @@ OPERATIONS = {'planning': 'research', 'search': 'research', 'analysis': 'analysi
               'report_review': 'review'}
 
 DEFAULT_OPERATIONS = tuple(OPERATIONS)
-OPERATIONS.update({name:'review' if name == 'dialogue_verify' else 'research'
+OPERATIONS.update({name:'review' if name in {'dialogue_verify', 'dialogue_compare_answers'} else 'research'
                    for name in dialogue_protocol.CONTRACTS})
 OPERATIONS[personal_memory.OPERATION] = 'research'
 OPERATIONS[personal_memory.COMPARE_OPERATION] = 'research'

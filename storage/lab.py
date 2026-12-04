@@ -67,6 +67,14 @@ class MemberLimit(Base):
     daily_calls: Mapped[int] = mapped_column(nullable=False)
 
 
+class MemoryConsent(Base):
+    __tablename__ = 'lab_memory_consent'
+    member_id: Mapped[str] = mapped_column(ForeignKey(Member.id), primary_key=True)
+    automatic_capture: Mapped[bool]
+    compare_explicit: Mapped[bool]
+    revision: Mapped[int]
+
+
 class ModelCall(Base):
     __tablename__ = 'lab_model_calls'
     __table_args__ = (Index('lab_model_calls_member_day', 'member_id', 'day'),)
@@ -220,7 +228,7 @@ class ResearchSopRevision(Base):
 
 MEMORY_TABLE_PAIRS = ((MemoryEntry, MemoryRevision), (PublicMemoryEntry, PublicMemoryRevision))
 TABLES = [record.__table__ for record in (Member, LoginSession, LoginLimit, Dispatch,
-                                         Intake, MemberLimit, ModelCall, AuditEvent, SharedAnalysis, SharedReview,
+                                         Intake, MemberLimit, MemoryConsent, ModelCall, AuditEvent, SharedAnalysis, SharedReview,
                                          EvaluationContribution, EvaluationPartition, AnswerRelease, AnswerObservation,
                                          ResearchSop, ResearchSopRevision,
                                          *(model for pair in MEMORY_TABLE_PAIRS for model in pair))]

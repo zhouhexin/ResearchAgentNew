@@ -211,6 +211,7 @@ def backup(destination):
 
 OPTIONAL_TABLE_GROUPS = [{model.__tablename__ for model in group} for group in (
     *lab.MEMORY_TABLE_PAIRS,
+    (lab.MemoryConsent,),
     (lab.EvaluationContribution, lab.EvaluationPartition, lab.AnswerRelease, lab.AnswerObservation),
     (lab.ResearchSop, lab.ResearchSopRevision),
 )]

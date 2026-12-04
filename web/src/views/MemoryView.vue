@@ -3,7 +3,7 @@ import {onMounted, ref} from 'vue'
 import {ElMessageBox} from 'element-plus'
 import {api} from '../api'
 import {session} from '../api/session'
-import type {MemoryItem, MemoryNote} from '../types/memory'
+import type {MemoryConsent, MemoryItem, MemoryNote} from '../types/memory'
 
 const kinds = {preference: '研究偏好', progress: '研究进度', hypothesis: '待验证假设'}
 const items = ref<MemoryItem[]>([])
@@ -14,11 +14,22 @@ const expires = ref('')
 const busy = ref(false)
 const error = ref('')
 const feedback = ref('')
+const consent = ref<MemoryConsent>()
 
 async function refresh() {
-  items.value = (await api.personalMemory()).items
+  const [notes, settings] = await Promise.all([api.personalMemory(), api.memoryConsent()])
+  items.value = notes.items
+  consent.value = settings
 }
 
+function saveConsent() {
+  const settings = consent.value
+  if (!settings) return
+  void perform(async () => {
+    consent.value = await api.updateMemoryConsent(settings)
+    feedback.value = '已保存记忆授权。'
+  })
+}
 async function perform(action: () => Promise<void>) {
   if (busy.value) return
   busy.value = true
@@ -101,7 +112,7 @@ async function revoke(item: MemoryItem) {
   <div class="page-heading">
     <div>
       <h1>个人记忆</h1>
-      <p>科研对话会自动筛选个人记忆，并保存你明确要求记住的信息。记忆仅本人可见。新对话勾选「使用个人记忆」后，匹配的记录供模型参考。</p>
+      <p>记忆仅本人可见。新对话勾选「使用个人记忆」后，匹配的记录供模型参考。</p>
     </div>
     <nav class="button-row" aria-label="记忆导航">
       <RouterLink to="/memory/lab">实验室公共记忆</RouterLink>
@@ -114,6 +125,21 @@ async function revoke(item: MemoryItem) {
       {{ error }} <button type="button" class="text-link" :disabled="busy" @click="perform(refresh)">刷新列表</button>
     </p>
     <p v-if="feedback" role="status" class="muted">{{ feedback }}</p>
+
+    <form v-if="consent" class="panel memory-editor" @submit.prevent="saveConsent">
+      <h2>记忆授权</h2>
+      <label class="consent-option">
+        <input v-model="consent.automatic_capture" type="checkbox" :disabled="busy" />
+        自动保存新记忆
+      </label>
+      <small class="muted">允许将对话输入和相关旧记忆发送给配置的模型，用于自动提取、去重和比对。</small>
+      <label class="consent-option">
+        <input v-model="consent.compare_explicit" type="checkbox" :disabled="busy" />
+        比对「请记住」的内容
+      </label>
+      <small class="muted">允许模型将你指定保存的内容与相关旧记忆比对。关闭时，遇到已有记忆会先保存为待核对。</small>
+      <div><el-button native-type="submit" :loading="busy">保存授权</el-button></div>
+    </form>
 
     <form v-if="draft" class="panel memory-editor" @submit.prevent="save">
       <h2>{{ editing ? '编辑记忆' : '添加记忆' }}</h2>
@@ -158,6 +184,8 @@ async function revoke(item: MemoryItem) {
 .memory-editor, .memory-item { width: 100%; padding: clamp(16px, 3vw, 24px); }
 .memory-editor, .memory-editor label { display: grid; gap: 8px; }
 .memory-editor { gap: 16px; }
+.memory-editor .consent-option { display: flex; align-items: center; }
+.consent-option input { width: auto; }
 .memory-editor h2, .memory-item h2 { margin-bottom: 4px; }
 .memory-fields { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); gap: 14px; }
 .memory-editor input, .memory-editor select, .memory-editor textarea { width: 100%; color: inherit; background: var(--rp-panel); border: 1px solid var(--rp-border); border-radius: 6px; padding: 8px; }

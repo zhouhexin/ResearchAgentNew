@@ -5,9 +5,10 @@ from importlib import import_module
 import json
 
 import pytest
+from sqlalchemy import event
 from sqlalchemy.exc import OperationalError
 
-from api import coverage, dialogue_runs as dialogue, documents, rereads, report_checks, tasks
+from api import analysis_results, coverage, dialogue_runs as dialogue, documents, rereads, report_checks, tasks
 from storage.db_models import DocumentChunkRecord, PaperDocumentRecord, PaperRecord
 from test.test_research_planning import GOAL, proposal
 from test.test_research_runtime_provenance import database_client, post, workspace
@@ -71,6 +72,64 @@ def reply(client, run, action, **kwargs):
         json={'action': action, 'prompt_id': run['pending']['id'] if run['pending'] else None, **kwargs})
 
 
+def test_library_batches_candidate_lookups_and_preserves_fixed_versions(chat, workspace):
+    client, _ = chat
+    _, _, Session = workspace
+    paper_ids = list(range(101, 141))
+    content = 'Synthetic robot vision evidence.'
+    digest = sha256(content.encode()).hexdigest()
+
+    def document(identifier, paper_id, source_type='pdf'):
+        return PaperDocumentRecord(id=identifier, paper_id=paper_id, source_url=f'fixture:{identifier}',
+            source_type=source_type, parser='controlled', content=content, content_sha256=digest, page_count=1)
+
+    with Session.begin() as db:
+        db.add_all([PaperRecord(id=pid, title=f'Robot vision {pid}', year=2025) for pid in paper_ids])
+        db.flush()
+        db.add_all([document(pid*10+version, pid, 'web' if version == 2 else 'pdf')
+                    for pid in paper_ids for version in (0,1,2)])
+        db.flush()
+        db.add_all([DocumentChunkRecord(id=pid*10+version, document_id=pid*10+version, chunk_index=0,
+            text=content,start_char=0,end_char=len(content),page_number=1)
+            for pid in paper_ids for version in (0,1,2)])
+    with tasks.connection() as db:
+        analysis_results.initialize(db)
+        for pid in paper_ids[:20]:
+            for version in (0,1):
+                identifier = f'analysis_{pid}_{version}'
+                stored_date = f'2026-01-0{version+1}'
+                analysis = {'id':identifier,'created_at':stored_date,'paper':{'id':pid},
+                    'document':{'id':pid*10+version,'content_sha256':digest if not version else 'stale'},
+                    'evidence_index':{f'E{pid*10+version}':{}}}
+                db.execute('INSERT INTO analyses VALUES (?,?,?,?)', (identifier,pid,stored_date,json.dumps(analysis)))
+
+    statements = []
+    engine = Session.kw['bind']
+    def record(_connection, _cursor, statement, _params, _context, _many):
+        statements.append(statement)
+
+    event.listen(engine, 'before_cursor_execute', record)
+    try:
+        for count in (1, 10, 40):
+            statements.clear()
+            selected = dialogue.materials.library({}, [], paper_ids[:count], fixed_text=True)
+            assert [row['paper_id'] for row in selected] == list(reversed(paper_ids[:count]))
+            assert len(statements) == 4
+            for row in selected:
+                pid = row['paper_id']
+                assert row['document_id'] == pid*10 + int(pid > 120)
+                assert row['analysis_id'] == (f'analysis_{pid}_0' if pid <= 120 else None)
+                assert row['document_text_sha256'] == digest
+    finally:
+        event.remove(engine, 'before_cursor_execute', record)
+
+    with Session.begin() as db:
+        db.add(document(1403, 140))
+    assert not dialogue.materials.library({}, [], [140])
+    assert dialogue.materials.library({}, [], [101])[0]['document_id'] == 1010
+    assert client.get('/api/v1/evidence/E1010').json()['text'] == content
+
+
 def test_answer_citations_retry_and_frozen_child_calls(chat, monkeypatch):
     client, state = chat
     state['bad_reference_once'] = True
@@ -88,6 +147,84 @@ def test_answer_citations_retry_and_frozen_child_calls(chat, monkeypatch):
     assert root['model_requests'][1]['task_id'] != root['id']
     replay = start(client, GOAL + '用 P1、P2、P3 回答。', 'same-request')
     assert replay['id'] == root['id'] and replay['calls_used'] == 5
+
+
+@pytest.mark.parametrize('outcome', ['more_claims_loses_coverage', 'fewer_claims_improves', 'comparison_unavailable'])
+def test_reread_selection_uses_question_coverage(chat, outcome):
+    client, state = chat
+    plan = proposal()
+    plan['scope'].update(requested_paper_count=None, count_evidence='',
+                         start_year=None, end_year=None, year_basis='unspecified', year_evidence='')
+    plan['research_questions'] = ['方法和精度如何比较？', '泛化和成本如何比较？']
+    state['extra_schemas']['ResearchPlan'] = lambda _: plan
+    calls = 0
+    before_claims = 5
+    after_claims = 8 if outcome == 'more_claims_loses_coverage' else 3
+
+    def answer(payload):
+        nonlocal calls
+        calls += 1
+        count = before_claims if calls == 1 else after_claims
+        return {'claims': [{'statement':f'第 {calls} 轮的结论 {i}',
+            'evidence_ids':[payload['evidence'][-1]['evidence_id']]} for i in range(count)],
+            'gaps':['旧版缺少部分比较。'] if calls == 1 else
+                   ['新版缺少泛化和成本。'] if outcome == 'more_claims_loses_coverage' else []}
+
+    def compare(payload):
+        assert len(payload['before']['claims']) == before_claims
+        assert len(payload['after']['claims']) == after_claims
+        partial = {'status':'partial','claim_indices':[0]}
+        answered = {'status':'answered','claim_indices':[1]}
+        if outcome == 'comparison_unavailable':
+            return {'questions':[], 'preserves_supported_findings':True}
+        return {'questions':[
+            {'question_id':'Q1','before':partial,'after':answered,'reason':'方法和精度得到了补充。'},
+            {'question_id':'Q2','before':answered,
+             'after':partial if outcome == 'more_claims_loses_coverage' else answered,
+             'reason':'核对泛化和成本。'}], 'preserves_supported_findings':True}
+
+    state['extra_schemas'].update(Answer=answer, AnswerComparison=compare)
+    goal = '只用文献库 P2，禁止外部搜索。比较机器人视觉方法、精度、泛化和成本。'
+    run = start(client, goal)
+    assert calls == 2, run
+    selected_new = outcome == 'fewer_claims_improves'
+    assert len(run['result']['claims']) == (after_claims if selected_new else before_claims)
+    assert run['result']['gaps'] == ([] if selected_new else ['旧版缺少部分比较。'])
+    comparison = tasks.get_task(run['id'])['dialogue']['steps']['initial_reread_coverage_compare']
+    assert comparison['decision'] == {'more_claims_loses_coverage':'regression',
+        'fewer_claims_improves':'improved', 'comparison_unavailable':'comparison_unavailable'}[outcome]
+    assert not state['fetches']
+
+
+def test_supplement_does_not_publish_gaps_from_rejected_answer(chat, monkeypatch):
+    client, state = chat
+    state['select_limit'] = 1
+    original_evidence_for = dialogue.materials.evidence_for
+    monkeypatch.setattr(dialogue.materials, 'evidence_for',
+        lambda selection, terms, exclude=(): [] if exclude else original_evidence_for(selection,terms))
+    monkeypatch.setattr(dialogue.Run, 'external', lambda _run, original, limit, query, paper_ids:
+        dialogue.materials.library(original['plan']['scope'], [query], [1]))
+
+    def answer(payload):
+        supplemental = len({item['paper_id'] for item in payload['evidence']}) == 2
+        ref = payload['evidence'][-1]['evidence_id']
+        return {'claims': [{'statement':'补检索候选结论' if supplemental else '原版已核验结论','evidence_ids':[ref]}],
+                'gaps':['候选独有的缺口。'] if supplemental else ['原版需要进一步证据。']}
+
+    state['extra_schemas'].update(Answer=answer, AnswerComparison=lambda _: {
+        'preserves_supported_findings':False, 'questions':[
+            {'question_id':'Q1','before':{'status':'partial','claim_indices':[0]},
+             'after':{'status':'unanswered','claim_indices':[]},'reason':'遗漏了部分原有信息。'}]})
+    waiting = start(client, GOAL)
+    assert waiting['pending']['kind'] == 'external'
+    assert reply(client, waiting, 'allow_external').status_code == 202
+    run = load(client, waiting['id'])
+    assert run['result']['claims'][0]['statement'] == '原版已核验结论'
+    assert '原版需要进一步证据。' in run['result']['gaps']
+    assert '候选独有的缺口。' not in run['result']['gaps']
+    assert all(row['paper_id'] == 2 for row in run['result']['evidence'].values())
+    compare = tasks.get_task(run['id'])['dialogue']['steps']['initial_supplement_coverage_compare']
+    assert compare['decision'] == 'regression'
 
 
 @pytest.mark.parametrize('action', ['local_only', 'allow_external'])

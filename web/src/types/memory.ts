@@ -5,6 +5,12 @@ interface MemoryText {
   expires_at: string | null
 }
 
+export interface MemoryConsent {
+  automatic_capture: boolean
+  compare_explicit: boolean
+  revision: number
+}
+
 export interface MemoryNote extends MemoryText {
   kind: 'preference' | 'progress' | 'hypothesis'
 }

@@ -40,7 +40,11 @@ def database():
     return lab.state_dir() / 'library.sqlite3'
 
 
-def load_shared(*, paper_id=None, analysis_id=None):
+def load_shared(*, paper_id=None, analysis_id=None, paper_ids=None):
+    if paper_ids is not None:
+        paper_ids = tuple(paper_ids)
+        if not paper_ids:
+            return []
     if not lab.enabled():
         return []
     lab.actor()
@@ -49,6 +53,8 @@ def load_shared(*, paper_id=None, analysis_id=None):
         query = query.where(lab.SharedAnalysis.id == analysis_id)
     if paper_id is not None:
         query = query.where(lab.SharedAnalysis.paper_id == paper_id)
+    if paper_ids is not None:
+        query = query.where(lab.SharedAnalysis.paper_id.in_(paper_ids))
     shares = []
     if analysis_id is None or analysis_id.startswith(SHARE_PREFIX):
         with sharing_transaction() as db:
@@ -66,6 +72,9 @@ def load_shared(*, paper_id=None, analysis_id=None):
         query, params = query + ' WHERE id=?', (analysis_id,)
     elif paper_id is not None:
         query, params = query + ' WHERE paper_id=?', (paper_id,)
+    elif paper_ids is not None:
+        placeholders = ','.join('?' for _ in paper_ids)
+        query, params = query + f' WHERE paper_id IN ({placeholders})', paper_ids
     with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
         return shares + [json.loads(row[0]) for row in db.execute(query + ' ORDER BY created_at DESC, id DESC', params)]
 

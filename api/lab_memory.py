@@ -38,6 +38,69 @@ class MemoryUnavailable(RuntimeUnavailable):
     code = 'LAB_MEMORY_UNAVAILABLE'
 
 
+class ConsentUpdate(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True)
+    automatic_capture: bool
+    compare_explicit: bool
+    expected_revision: int = Field(ge=0)
+
+
+def consent_values(row):
+    return {'automatic_capture':row.automatic_capture if row else False,
+            'compare_explicit':row.compare_explicit if row else False, 'revision':row.revision if row else 0}
+
+
+@router.get('/consent')
+def memory_consent():
+    actor = owner()
+    try:
+        with transaction() as db:
+            return consent_values(db.get(lab.MemoryConsent, actor.id))
+    except SQLAlchemyError as exc:
+        if missing_consent_table(exc):
+            return consent_values(None)
+        raise
+
+
+def missing_consent_table(exc):
+    driver = getattr(exc, 'orig', None)
+    return (getattr(driver, 'sqlstate', None) or getattr(driver, 'pgcode', None)) == '42P01'
+
+
+@router.put('/consent')
+def update_memory_consent(body: ConsentUpdate):
+    actor = owner()
+    try:
+        with transaction() as db:
+            member = db.get(lab.Member, actor.id, with_for_update=True)
+            if not member or not member.active:
+                raise HTTPException(403, detail='当前账号无法修改记忆设置。')
+            current = db.get(lab.MemoryConsent, actor.id)
+            previous = consent_values(current)
+            if body.expected_revision != previous['revision']:
+                raise HTTPException(409, detail='记忆设置已经更新，请刷新后重试。')
+            new = {'automatic_capture':body.automatic_capture, 'compare_explicit':body.compare_explicit}
+            if any(previous[key] != value for key, value in new.items()):
+                current = db.merge(lab.MemoryConsent(member_id=actor.id, revision=previous['revision']+1, **new))
+                for key, value in new.items():
+                    if previous[key] != value:
+                        audit(db, f'memory_{key}_{"enabled" if value else "disabled"}',
+                              actor.id, actor=f'member:{actor.id}')
+            return consent_values(current)
+    except SQLAlchemyError as exc:
+        if missing_consent_table(exc):
+            raise HTTPException(503, detail='请运行 python manage_lab.py init 初始化记忆授权表。') from None
+        raise
+
+
+def check_consent(snapshot, db=None):
+    if not snapshot or not (snapshot.get('automatic_capture') or snapshot.get('compare_explicit')):
+        raise MemoryUnavailable('本轮未授权模型处理个人记忆。')
+    current = memory_consent() if db is None else consent_values(db.get(lab.MemoryConsent, owner().id))
+    if snapshot['revision'] != current['revision']:
+        raise MemoryUnavailable('记忆授权已变化，本轮记忆处理已停止。')
+
+
 class NoteFields(BaseModel):
     model_config = ConfigDict(extra='forbid', str_strip_whitespace=True)
     kind: str
@@ -204,7 +267,7 @@ def capture_safe(text):
 
 
 def save_dialogue_notes(task_id, notes, *, explicit, compare=False, expected_active=None, activate=(),
-                        progress_updates=None):
+                        progress_updates=None, consent=None):
     """Keep repeated processing idempotent and leave edited or revoked history intact."""
     from api import lab_dispatch
     if not notes and not activate and not progress_updates:
@@ -217,6 +280,8 @@ def save_dialogue_notes(task_id, notes, *, explicit, compare=False, expected_act
         member = db.get(lab.Member, actor.id, with_for_update=True)
         if not member or not member.active:
             raise MemoryUnavailable('当前账号无法写入个人记忆。')
+        if not explicit:
+            check_consent(consent, db)
         if execution := lab_dispatch.EXECUTION.get():
             lab_dispatch.leased(db, execution)
         query = current_query(PERSONAL_MODELS, actor.id)

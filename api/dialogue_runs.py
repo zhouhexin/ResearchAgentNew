@@ -148,9 +148,13 @@ def start(body:Submit, background_tasks:BackgroundTasks):
             sop=lab_sops.freeze(body.sop)
             if sop['skills']:
                 settings['answer_skills']=sop['skills']
+        consent = lab_memory.memory_consent() if lab.enabled() else {}
+        automatic = consent.get('automatic_capture', False) and not sop
+        compare = automatic or consent.get('compare_explicit', False)
         operations = [operation for operation in runtime_bindings.OPERATIONS
-                      if (operation != personal_memory.OPERATION or (lab.enabled() and not sop))
-                      and (operation != personal_memory.COMPARE_OPERATION or lab.enabled())
+                      if (operation != personal_memory.OPERATION or automatic)
+                      and (operation != personal_memory.COMPARE_OPERATION or compare)
+                      and (operation != 'dialogue_compare_answers' or not sop)
                       and (operation != 'dialogue_memory_intent' or body.use_personal_memory)]
         bundle = runtime_bindings.capture_bundle(operations, **settings)
         policy = 'local_only' if sop or NO_EXTERNAL.search(body.message) else (
@@ -163,8 +167,9 @@ def start(body:Submit, background_tasks:BackgroundTasks):
             dedup_key=body.request_id,dedup_finished=True,metadata={'research_goal':body.message,'dialogue':run,'model_requests':[],
                                                'personal_memory':None, 'personal_memory_catalogue':catalogue,
                                                'personal_memory_clock':memory_clock,
+                                               'memory_consent':consent,
                                                'lab_memory':public_memory,'sop':sop,
-                                               'memory_check_pending':lab.enabled(),
+                                               'memory_check_pending':bool(compare),
                                                **runtime_bindings.metadata(bundle,'dialogue')})
         memory_enabled = task.get('personal_memory_catalogue') is not None or bool(task.get('personal_memory'))
         prior_clock = task.get('personal_memory_clock')
@@ -245,7 +250,7 @@ def reply(identifier:str, body:Reply, background_tasks:BackgroundTasks):
             run['pending'] = None
         run['status'] = 'queued'
         value.update(status='queued',error=None,stage='等待继续研究',updated_at=tasks.now())
-        value['memory_check_pending'] = lab.enabled()
+        value['memory_check_pending'] = personal_memory.COMPARE_OPERATION in value.get('runtime_bindings', {})
         db.execute('UPDATE tasks SET payload=? WHERE id=?',(json.dumps(value,ensure_ascii=False),identifier))
     if lab.enabled() and body.action == 'clarify':
         dialogue_memory.remember_explicit(value)
@@ -504,6 +509,26 @@ class Run:
         materials.verify_evidence(list(accepted.values()))
         return {'claims':claims,'gaps':list(dict.fromkeys(gaps)),'evidence':accepted}
 
+    def prefers_answer(self, key, questions, before, after):
+        if self.sop:
+            return len(after['claims']) >= len(before['claims'])
+        if not after['claims'] or before == after:
+            return False
+        def compare():
+            payload = {'questions':[{'question_id':f'Q{i}', 'question':question}
+                                    for i, question in enumerate(questions, 1)],
+                       'before':{field:before[field] for field in ('claims','gaps')},
+                       'after':{field:after[field] for field in ('claims','gaps')}}
+            try:
+                report = self.model('dialogue_compare_answers', payload)
+                decision = protocol.coverage_decision(report, questions, len(before['claims']), len(after['claims']))
+            except Exception as exc:
+                logger.warning('回答覆盖比较未完成 task=%s error_type=%s', self.id, type(exc).__name__)
+                return {'decision':'comparison_unavailable', 'error_type':type(exc).__name__}
+            return {**report, 'decision':decision}
+        result = self.once(key+'_coverage_compare','正在比较新旧回答对原问题的覆盖',compare)
+        return result['decision'] == 'improved'
+
     def execution(self, plan, selected):
         if len(selected)<2:
             return None
@@ -687,7 +712,7 @@ def finish_research(run, tag, intent, original, selected, terms, specific, limit
         if more:
             evidence = [*evidence,*more]
             reread = run.answer(tag+'_reread',questions,evidence)
-            if len(reread['claims'])>=len(verified['claims']):
+            if run.prefers_answer(tag+'_reread',questions,verified,reread):
                 verified = reread
                 gaps = [*verified['gaps'],*missing]
                 if is_report and initial_execution is None:
@@ -722,15 +747,16 @@ def finish_research(run, tag, intent, original, selected, terms, specific, limit
             extra = run.once(tag+'_external_read','正在读取新增原文',
                              lambda:materials.evidence_for(actual,terms))
             revised = run.answer(tag+'_supplement',questions,[*evidence,*extra])
-            if len(revised['claims']) >= len(verified['claims']):
+            if run.prefers_answer(tag+'_supplement',questions,verified,revised):
                 verified = revised
-            gaps = [*verified['gaps'], *revised['gaps']]
+            gaps = [*verified['gaps']]
             if expected and len(selected)<expected:
                 gaps.append(f'只取得 {len(selected)} 篇可读论文，原需求为 {expected} 篇。')
             state['result'] = {**verified, 'paper_ids': paper_ids}
             run.save('新增材料核验完成')
             if is_report and len(selected)>=2:
                 initial_execution, assessed = run_report_inputs(run,tag+'_supplement',original,selected)
+                coverage_id = assessed['id'] if assessed else None
                 gaps.extend(uncovered(assessed))
 
     if not paper_ids and not specific:

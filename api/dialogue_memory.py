@@ -36,22 +36,22 @@ def remember_explicit(task):
         return
     task_id = task['id']
     try:
-        compare = policy.COMPARE_OPERATION in task.get('runtime_bindings', {})
-        saved = lab_memory.save_dialogue_notes(task_id, notes, explicit=True, compare=compare)
-        state = {'ids':saved, 'withheld':withheld, 'failed':False}
-        if compare:
-            state['pending_ids'] = [item['id'] for item in lab_memory.dialogue_notes(saved)
-                                    if item['status'] == 'pending']
+        saved = lab_memory.save_dialogue_notes(task_id, notes, explicit=True, compare=True)
+        pending = [item['id'] for item in lab_memory.dialogue_notes(saved) if item['status'] == 'pending']
+        state = {'ids':saved, 'withheld':withheld, 'failed':False, 'pending_ids':pending,
+                 'comparison_authorized':bool(task.get('memory_consent', {}).get('compare_explicit'))}
     except Exception as exc:
         logger.warning('对话重点记忆写入失败 task=%s error_type=%s', task_id, type(exc).__name__)
         state = {'ids':task.get('explicit_memory_write', {}).get('ids', []), 'withheld':withheld, 'failed':True}
     tasks.update_task(task_id, explicit_memory_write=state)
 
 
-def invoke(bundle, operation, schema, payload):
+def invoke(task, operation, schema, payload):
+    bundle = task['runtime_bindings']
     binding = runtime_bindings.restore(bundle, operation)
     method = binding.settings['method']
     with binding.llm() as llm:
+        lab_memory.check_consent(task.get('memory_consent'))
         response = llm.with_structured_output(schema, method=method, strict=True if method == 'json_schema' else None,
             include_raw=True).invoke([('system', binding.version.contract(operation)['prompt']),
                 ('human', json.dumps(payload, ensure_ascii=False))])
@@ -81,7 +81,7 @@ def automatic_candidates(task, state):
         return []
     state.update(through=max(candidates), status='running')
     tasks.update_task(task['id'], automatic_memory_write=state)
-    model, binding = invoke(bundle, policy.OPERATION, policy.MemorySelections,
+    model, binding = invoke(task, policy.OPERATION, policy.MemorySelections,
         {'messages':[{'message_index':index, 'text':message} for index, message in candidates.items()]})
     state.update(runtime_snapshot_id=binding.runtime.id, agent_version_id=binding.version.id)
     notes = []
@@ -114,7 +114,7 @@ def memory_matches(task, candidates, active):
                    key=lambda item:len(terms & words(item['note']['content'])), reverse=True)[:24]
     if not prior and not any(pending_id is None for _, pending_id, _ in candidates[1:]):
         return {}, prior, {}
-    model, binding = invoke(task['runtime_bindings'], policy.COMPARE_OPERATION, policy.MemoryMatches, {
+    model, binding = invoke(task, policy.COMPARE_OPERATION, policy.MemoryMatches, {
         'candidates':[{'candidate_index':i, 'text':note.content, 'kind':note.kind, 'explicit':bool(pending_id)}
                       for i, (_, pending_id, note) in enumerate(candidates)],
         'memories':[{'memory_index':i, 'text':item['note']['content'], 'kind':item['note']['kind'],
@@ -178,16 +178,20 @@ def plan_ordinary_notes(candidates, matches, prior, conflicts):
 
 
 def remember_automatically(task):
-    if policy.COMPARE_OPERATION not in task.get('runtime_bindings', {}):
+    consent = task.get('memory_consent') or {}
+    if (policy.COMPARE_OPERATION not in task.get('runtime_bindings', {})
+            or not any(consent.get(key) for key in ('automatic_capture', 'compare_explicit'))):
         return
     task_id = task['id']
     prior_state = dict(task.get('automatic_memory_write', {}))
     state = {**prior_state, 'ids': prior_state.get('ids', [])}
-    pending_ids = task.get('explicit_memory_write', {}).get('pending_ids', [])
+    pending_ids = (task.get('explicit_memory_write', {}).get('pending_ids', [])
+                   if consent.get('compare_explicit') else [])
     conflicts = task.get('memory_conflicts', {})
     compared_ids = {item['pending_id'] for item in conflicts.values() if item['pending_id']}
     try:
-        automatic = automatic_candidates(task, state) or []
+        lab_memory.check_consent(consent)
+        automatic = (automatic_candidates(task, state) or []) if consent.get('automatic_capture') else []
     except Exception as exc:
         logger.warning('对话自动记忆提取未完成 task=%s error_type=%s', task_id, type(exc).__name__)
         state['status'] = 'failed'
@@ -224,12 +228,13 @@ def remember_automatically(task):
                                        'prior':references, 'comparison':fixed}
             elif pending_id:
                 activate.append(pending_id)
-        if created:
-            append_conflicts(task_id, created)
         acceptable, updates = plan_ordinary_notes(candidates, matches, prior, conflicts)
+        lab_memory.check_consent(consent)
         saved = lab_memory.save_dialogue_notes(task_id, acceptable, explicit=False,
             expected_active=[(item['id'], item['revision'], item['sha256']) for item in active], activate=activate,
-            progress_updates=updates)
+            progress_updates=updates, consent=consent)
+        if created:
+            append_conflicts(task_id, created)
         if activate:
             explicit_state = tasks.get_task(task_id).get('explicit_memory_write', {})
             tasks.update_task(task_id, explicit_memory_write={**explicit_state,

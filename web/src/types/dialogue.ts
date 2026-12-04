@@ -47,7 +47,8 @@ export interface DialogueRun {
   memory_lookup_error?: string
   memory_originals_error?: string
   memory_input_tokens_estimate?: number
-  explicit_memory_write?: {ids: string[]; pending_ids?: string[]; withheld: number; failed: boolean} | null
+  explicit_memory_write?: {ids: string[]; pending_ids?: string[]; withheld: number; failed: boolean;
+    comparison_authorized?: boolean} | null
   memory_check_pending?: boolean
   memory_conflicts?: {id:string; question:string; incoming:string; previous:string[];
     decision:'this_dialogue'|'update'|null}[]

@@ -47,10 +47,20 @@ def submit(client, headers, message, **params):
     return response.json()['task_id']
 
 
+def set_consent(client, headers, *, automatic=True, explicit=False):
+    endpoint = MEMORY + '/consent'
+    revision = client.get(endpoint).json()['revision']
+    response = client.put(endpoint, headers=headers, json={'automatic_capture':automatic,
+        'compare_explicit':explicit, 'expected_revision':revision})
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
 def test_explicit_message_is_saved_before_model_and_only_for_owner(lab_http, monkeypatch):
     a, b, login, ids, state, _ = lab_http
     headers = login(a, 'alpha')
     login(b, 'bravo')
+    set_consent(a, headers, automatic=False, explicit=True)
     monkeypatch.setattr(lab_memory, 'MAX_ENTRIES', 1)
     manual = a.post(MEMORY, headers=headers, json={'kind':'preference','title':'旧偏好','content':'保留小数。'})
     assert manual.status_code == 201
@@ -77,6 +87,7 @@ def test_model_chooses_from_user_words_and_repeated_capture_respects_revocation(
     a, b, login, _, state, _ = lab_http
     headers = login(a, 'alpha')
     login(b, 'bravo')
+    set_consent(a, headers)
     quote = '我长期比较 Jetson 上的单目和双目深度估计。'
     rejected = '我已验证了所有模型。'
     state['extra_schemas']['MemorySelections'] = lambda body: {'selections':[
@@ -104,6 +115,7 @@ def test_model_chooses_from_user_words_and_repeated_capture_respects_revocation(
 def test_automatic_model_failure_keeps_research_and_explicit_note(lab_http):
     a, _, login, _, state, _ = lab_http
     headers = login(a, 'alpha')
+    set_consent(a, headers)
     state['fail_schema'] = 'MemorySelections'
     task = submit(a, headers, GOAL+'请记住：回答时先注明单位。')
     assert lab_dispatch.run_once()
@@ -119,6 +131,7 @@ def test_automatic_model_failure_keeps_research_and_explicit_note(lab_http):
 def test_explicit_clarification_is_saved_before_resume(lab_http):
     a, _, login, ids, state, _ = lab_http
     headers = login(a, 'alpha')
+    set_consent(a, headers, automatic=False, explicit=True)
     state['extra_schemas']['Intent'] = lambda body: {
         'deliverable':'answer', 'terms':['robot vision'], 'clarification':'research_topic'}
     task = submit(a, headers, '只用文献库。')
@@ -172,6 +185,7 @@ def selection(quote, *, kind='progress', topic='Atlas', brief=''):
 def test_dialogue_conflict_requires_owner_decision(lab_http, action, explicit):
     a, b, login, _, state, _ = lab_http
     headers, other = login(a, 'alpha'), login(b, 'bravo')
+    set_consent(a, headers, automatic=not explicit, explicit=explicit)
     old = original_preference(a, headers)
     quote = '请记住：以后综述默认改用英文。' if explicit else '我长期用英文写综述。'
     state['extra_schemas']['MemoryMatches'] = lambda body: {'matches':[
@@ -211,6 +225,7 @@ def test_dialogue_conflict_requires_owner_decision(lab_http, action, explicit):
 def test_clear_current_only_clause_is_never_a_long_term_candidate(lab_http):
     a, _, login, _, state, _ = lab_http
     headers = login(a, 'alpha')
+    set_consent(a, headers)
     old = original_preference(a, headers)
     local = '请记住：这篇综述用英文。'
     state['extra_schemas']['MemorySelections'] = lambda body: {'selections':[
@@ -227,6 +242,7 @@ def test_clear_current_only_clause_is_never_a_long_term_candidate(lab_http):
 def test_ordinary_memory_deduplicates_against_saved_notes_and_same_message(lab_http):
     a, _, login, _, state, _ = lab_http
     headers = login(a, 'alpha')
+    set_consent(a, headers)
     old = original_preference(a, headers)
     same_as_old = '我的综述通常用中文写。'
     first = '我习惯在图表中注明测量单位。'
@@ -253,6 +269,7 @@ def test_ordinary_memory_deduplicates_against_saved_notes_and_same_message(lab_h
 def test_progress_updates_same_record_without_changing_frozen_context(lab_http):
     a, _, login, ids, state, _ = lab_http
     headers = login(a, 'alpha')
+    set_consent(a, headers)
     first = 'Atlas 的论文筛选已完成初筛。'
     next_step = 'Atlas 的论文筛选已完成全文筛选。'
     latest = 'Atlas 的论文筛选已完成最终纳入。'
@@ -289,6 +306,7 @@ def test_progress_updates_same_record_without_changing_frozen_context(lab_http):
 def test_ordinary_progress_keeps_a_manually_edited_record(lab_http):
     a, _, login, _, state, _ = lab_http
     headers = login(a, 'alpha')
+    set_consent(a, headers)
     first = 'Atlas 的论文筛选已完成初筛。'
     updated = 'Atlas 的论文筛选已完成全文筛选。'
     state['extra_schemas']['MemorySelections'] = lambda body: {'selections':[selection(first)]}
@@ -310,6 +328,7 @@ def test_ordinary_progress_keeps_a_manually_edited_record(lab_http):
 def test_on_demand_recall_uses_brief_and_opens_fixed_original_only_when_requested(lab_http, monkeypatch):
     a, b, login, _, state, _ = lab_http
     headers, other = login(a, 'alpha'), login(b, 'bravo')
+    set_consent(a, headers)
     brief = 'Atlas 已完成全文筛选。'
     original = brief + 'Atlas 排除未说明纳入样本来源的研究。' * 9
     state['extra_schemas']['MemorySelections'] = lambda body: {'selections':[selection(original, brief=brief)]}
@@ -532,3 +551,67 @@ def test_unclear_memory_time_is_confirmed_in_dialogue(lab_http):
     assert result['status'] == 'succeeded' and result['result']['memory_lookup']
     assert result['personal_memory']['time']['kind'] == 'as_of'
     assert result['memory_summaries'] == [] and result['calls_used'] == 2
+
+
+@pytest.mark.parametrize('automatic,recall', [(False,False),(False,True),(True,False),(True,True)])
+def test_capture_and_recall_consent_are_independent(lab_http, automatic, recall):
+    a, b, login, _, state, _ = lab_http
+    headers, other = login(a, 'alpha'), login(b, 'bravo')
+    assert a.get(MEMORY+'/consent').json() == {
+        'automatic_capture':False,'compare_explicit':False,'revision':0}
+    if automatic:
+        set_consent(a, headers)
+    assert not b.get(MEMORY+'/consent', headers=other).json()['automatic_capture']
+    original_preference(a, headers)
+    state['extra_schemas']['MemoryIntent'] = lambda _:memory_intent('preference')
+    quote = 'Atlas 的筛选工作进入人工复核。'
+    state['extra_schemas']['MemorySelections'] = lambda _: {'selections':[selection(quote)]}
+    task = submit(a, headers, GOAL+quote, use_personal_memory=recall)
+    assert lab_dispatch.run_once()
+    schemas = [schema for _, schema, _ in state['requests']]
+    assert ('MemorySelections' in schemas) == automatic
+    assert ('MemoryMatches' in schemas) == automatic
+    assert any('personal_memory' in body for _, _, body in state['requests']) == recall
+    assert any(row['note']['content'] == quote for row in a.get(MEMORY).json()['items']) == automatic
+    assert a.get(f'{RUNS}/{task}').json()['result']['claims']
+
+
+def test_revoking_capture_invalidates_queued_and_inflight_capture(lab_http):
+    a, _, login, _, state, _ = lab_http
+    headers = login(a, 'alpha')
+    original_preference(a, headers)
+    quote = 'Atlas 的筛选工作进入人工复核。'
+    set_consent(a, headers)
+    queued = submit(a, headers, GOAL+quote)
+    set_consent(a, headers, automatic=False)
+    set_consent(a, headers)
+    assert lab_dispatch.run_once()
+    assert 'MemorySelections' not in [schema for _, schema, _ in state['requests']]
+    assert a.get(f'{RUNS}/{queued}').json()['result']['claims']
+
+    def revoke_during_extraction(_):
+        set_consent(a, headers, automatic=False)
+        return {'selections':[selection(quote)]}
+
+    state['extra_schemas']['MemorySelections'] = revoke_during_extraction
+    inflight = submit(a, headers, GOAL+quote)
+    assert lab_dispatch.run_once()
+    assert 'MemorySelections' in [schema for _, schema, _ in state['requests']]
+    assert 'MemoryMatches' not in [schema for _, schema, _ in state['requests']]
+    assert a.get(f'{RUNS}/{inflight}').json()['result']['claims']
+    assert len(a.get(MEMORY).json()['items']) == 1
+
+
+def test_explicit_note_is_saved_without_sending_old_memories_by_default(lab_http):
+    a, _, login, _, state, _ = lab_http
+    headers = login(a, 'alpha')
+    old = original_preference(a, headers)
+    explicit = '请记住：以后综述默认改用英文。'
+    task = submit(a, headers, GOAL+explicit)
+    assert lab_dispatch.run_once()
+    items = a.get(MEMORY).json()['items']
+    pending, = [row for row in items if row['status'] == 'pending']
+    assert pending['note']['content'] == explicit
+    assert old in items
+    assert not {'MemorySelections','MemoryMatches'} & {schema for _, schema, _ in state['requests']}
+    assert a.get(f'{RUNS}/{task}').json()['explicit_memory_write']['pending_ids'] == [pending['id']]

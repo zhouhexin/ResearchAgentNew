@@ -310,6 +310,9 @@ async function authorizeEvaluation() {
         </p>
         <p v-if="run.explicit_memory_write?.ids.length">已保留 {{ run.explicit_memory_write.ids.length }} 条重点记忆 · <RouterLink to="/memory">查看个人记忆</RouterLink></p>
         <p v-if="run.explicit_memory_write?.pending_ids?.length">其中 {{ run.explicit_memory_write.pending_ids.length }} 条正在核对或待确认。</p>
+        <p v-if="run.explicit_memory_write?.pending_ids?.length && run.explicit_memory_write.comparison_authorized === false">
+          本轮未授权模型比对重点记忆。<RouterLink to="/memory">查看记忆授权</RouterLink>
+        </p>
         <p v-if="run.explicit_memory_write?.failed" role="status">重点记忆暂未保存，请留意个人记忆列表。</p>
         <p v-if="run.explicit_memory_write?.withheld" role="status">含凭据信息的重点内容已跳过。</p>
         <p v-if="run.lab_memory">实验室公共记忆 · {{ memoryUsage(run.lab_memory, run.lab_memory_operations) }}</p>

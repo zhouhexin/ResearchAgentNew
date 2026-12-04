@@ -1,5 +1,5 @@
 import type {DialogueMemoryText,DialogueReply,DialogueRun} from '../types/dialogue'
-import type {LabMemoryItem,LabMemoryList,LabMemoryNote,MemoryItem,MemoryNote} from '../types/memory'
+import type {LabMemoryItem,LabMemoryList,LabMemoryNote,MemoryConsent,MemoryItem,MemoryNote} from '../types/memory'
 import type {Contribution,ReleaseDecision,ReleaseState} from '../types/lab-evaluation'
 import type {SopDraft,SopPair,SopSelection,SopTemplate,SopVersion} from '../types/sop'
 import {http} from './http'
@@ -39,6 +39,9 @@ export const api={
      memory_timezone:Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'}:{}),
      ...(useLabMemory?{use_lab_memory:true}:{}),...(sop?{sop}:{})}),
  personalMemory:()=>request<{items:MemoryItem[]}>('GET','/memory'),
+ memoryConsent:()=>request<MemoryConsent>('GET','/memory/consent'),
+ updateMemoryConsent:({revision, automatic_capture, compare_explicit}:MemoryConsent)=>
+   request<MemoryConsent>('PUT','/memory/consent',{expected_revision:revision, automatic_capture, compare_explicit}),
  createMemory:(note:MemoryNote)=>request<MemoryItem>('POST','/memory',note),
  updateMemory:(item:MemoryItem,note:MemoryNote,status:'active'|'disabled')=>request<MemoryItem>('PATCH',`/memory/${encodeURIComponent(item.id)}`,{expected_revision:item.revision,note,status}),
  revokeMemory:(item:MemoryItem)=>request<MemoryItem>('POST',`/memory/${encodeURIComponent(item.id)}/revoke`,{expected_revision:item.revision}),
