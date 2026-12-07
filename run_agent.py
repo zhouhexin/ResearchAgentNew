@@ -1,5 +1,6 @@
 
 import os
+from contextlib import nullcontext
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -7,6 +8,7 @@ from langchain_core.messages import HumanMessage
 from langchain_openai import ChatOpenAI
 
 from agent.citation_guard import citation_report
+from agent.llm_runtime import analysis_llm, model_provider
 from agent.research_tools import make_research_tools
 from agent.workflow import build_research_agent
 
@@ -16,18 +18,18 @@ def main():
 
     database_url = os.environ["DATABASE_URL"]
 
-    # 1. 初始化大语言模型
-    llm = ChatOpenAI(
-        model=os.environ["LLM_MODEL"],
-        api_key=os.environ["LLM_API_KEY"],
-        base_url=(
-            os.getenv("LLM_BASE_URL") or None
-        ),
-        use_responses_api=False,
-        timeout=60,
-        max_retries=2,
-    )
+    if model_provider() == 'ollama':
+        model = analysis_llm(read_timeout=60, retries=2, trust_env=True)
+    else:
+        model = nullcontext(ChatOpenAI(
+            model=os.environ["LLM_MODEL"], api_key=os.environ["LLM_API_KEY"],
+            base_url=os.getenv("LLM_BASE_URL") or None, use_responses_api=False, timeout=60, max_retries=2,
+        ))
+    with model as llm:
+        run_research(llm, database_url)
 
+
+def run_research(llm, database_url):
     # 2. 加载已有科研工具
     tools, engine = make_research_tools(
         database_url

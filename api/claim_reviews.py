@@ -18,7 +18,7 @@ from agent.analysis_schema import PaperAnalysis
 from agent.analysis_validator import CATEGORIES, EvidenceSource, PaperContext, validate_analysis
 from agent.claim_verifier import POLICY_VERSION, ReviewPrecheckError, prepare_claim
 from agent.claim_reference_verifier import QUOTE_PROTOCOL
-from agent.llm_runtime import analysis_llm, model_name, model_endpoint, model_http_backend
+from agent.llm_runtime import analysis_llm, model_cache_options, model_name, model_endpoint, model_http_backend
 from agent.paper_context import verify_paper_context, DocumentChangedError
 from api.analyses import model_settings, safe_source
 from api.analysis_results import load_result
@@ -115,15 +115,17 @@ def configuration(snapshot, settings, binding=None):
         raise ValueError('辅助评审输入和输出预算必须为正整数。')
     endpoint = binding.runtime.endpoint if binding else model_endpoint()
     parsed = urlsplit(endpoint)
+    backend = binding.runtime.backend if binding else model_http_backend()
+    runtime_options = binding.runtime.id if binding else fingerprint(model_cache_options() or {
+        key: os.getenv(key, '') for key in ('LLM_ENABLE_THINKING', 'LLM_MAX_OUTPUT_TOKENS', 'CODEX_USE_SYSTEM_PROXY')})
     return {'policy_version': POLICY_VERSION, 'quote_protocol': QUOTE_PROTOCOL,
         'analysis_id': snapshot['id'], 'snapshot_sha256': fingerprint(snapshot),
-        'context_policy': CONTEXT_POLICY, 'provider': binding.runtime.backend if binding else model_http_backend(), 'model_name': binding.runtime.model if binding else model_name(),
+        'context_policy': CONTEXT_POLICY, 'provider': backend, 'model_name': binding.runtime.model if binding else model_name(),
         'endpoint': parsed.scheme + '://' + (parsed.hostname or ''), 'endpoint_sha256': fingerprint(endpoint),
         'timeout': settings['timeout'], 'sdk_retries': settings['retries'], 'structured_method': settings['method'],
         'max_output_tokens': tokens, 'max_input_chars': max_chars, 'trust_env': True,
         **({'agent_version_id': binding.version.id, 'runtime_snapshot_id': binding.runtime.id} if binding else {}),
-        'runtime_options_sha256': binding.runtime.id if binding else fingerprint({key: os.getenv(key, '') for key in
-            ('LLM_ENABLE_THINKING', 'LLM_MAX_OUTPUT_TOKENS', 'CODEX_USE_SYSTEM_PROXY')})}
+        'runtime_options_sha256': runtime_options}
 
 
 def item_results(record):

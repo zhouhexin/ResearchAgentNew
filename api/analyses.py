@@ -16,7 +16,10 @@ from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
 from agent.analysis_validator import EvidenceValidationError, export_analysis
-from agent.llm_runtime import analysis_llm, model_http_backend, model_name, model_endpoint, validate_model_configuration
+from agent.llm_runtime import (
+    analysis_llm, model_cache_options, model_env, model_http_backend, model_name, model_endpoint,
+    validate_model_configuration,
+)
 from agent.codex_model import CodexExecutionError
 from agent.model_diagnostics import model_connection_diagnostic, model_timeout_diagnostic
 from agent.paper_analyzer import StructuredAnalysisError
@@ -82,13 +85,13 @@ class AnalysisRequest(BaseModel):
 def model_settings():
     validate_model_configuration()
     try:
-        timeout = float(os.getenv('LLM_READ_TIMEOUT', '400'))
-        retries = int(os.getenv('LLM_MAX_RETRIES', '0'))
+        timeout = float(model_env('LLM_READ_TIMEOUT', '400'))
+        retries = int(model_env('LLM_MAX_RETRIES', '0'))
     except ValueError:
         raise ValueError('模型超时或重试次数配置无效。') from None
     if not math.isfinite(timeout) or timeout <= 0 or retries < 0:
         raise ValueError('模型超时须为正数，重试次数不能为负数。')
-    method = os.getenv('STRUCTURED_OUTPUT_METHOD', 'json_schema')
+    method = model_env('STRUCTURED_OUTPUT_METHOD', 'json_schema')
     if method not in {'json_schema', 'function_calling'}:
         raise ValueError('STRUCTURED_OUTPUT_METHOD 必须为 json_schema 或 function_calling。')
     return {'timeout': timeout, 'retries': retries, 'method': method}
@@ -297,7 +300,8 @@ def start_analysis(body: AnalysisRequest, background_tasks: BackgroundTasks):
                 database_url=os.environ['DATABASE_URL'], db_factory=make_db)
         fingerprint = plan_fingerprint(context, batches, model=binding[1].model if binding else model_name(),
             base_url=binding[1].endpoint if binding else model_endpoint(), method=settings['method'], scope=body.scope,
-            batch_size=body.batch_size, max_chars=max_chars)
+            batch_size=body.batch_size, max_chars=max_chars,
+            request_options=model_cache_options() if binding is None else None)
         if binding:
             fingerprint = content_fingerprint({'plan': fingerprint, 'version': binding[0].id, 'runtime': binding[1].id})
         store = AnalysisBatchStore(tasks.database_path())

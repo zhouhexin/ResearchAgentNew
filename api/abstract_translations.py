@@ -2,7 +2,6 @@
 import hashlib
 import json
 import logging
-import os
 import sqlite3
 from uuid import uuid4
 
@@ -13,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from agent.abstract_translation import VERSION, PROMPT, AbstractTranslationOutput, AbstractTranslationError, translate_abstract
 from agent.codex_model import CodexExecutionError
-from agent.llm_runtime import analysis_llm, model_name, model_endpoint, model_http_backend
+from agent.llm_runtime import analysis_llm, model_cache_identity, model_env, model_name, model_http_backend
 from agent.model_diagnostics import model_connection_diagnostic, model_timeout_diagnostic
 from api.analyses import model_settings
 from api.tasks import connection, now, update_task
@@ -41,7 +40,7 @@ def initialize(db):
 
 def translation_key(body):
     return 'abstract_' + hashlib.sha256(json.dumps([VERSION, PROMPT, AbstractTranslationOutput.model_json_schema(),
-        body.title, body.abstract, model_name(), model_endpoint(), os.getenv('STRUCTURED_OUTPUT_METHOD', 'json_schema')],
+        body.title, body.abstract, *model_cache_identity(), model_env('STRUCTURED_OUTPUT_METHOD', 'json_schema')],
         ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
 

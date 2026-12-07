@@ -1,9 +1,11 @@
 import type {DialogueMemoryText,DialogueReply,DialogueRun} from '../types/dialogue'
+import type {ModelConfiguration,ModelConfigurationState} from '../types/model-configuration'
 import type {LabMemoryItem,LabMemoryList,LabMemoryNote,MemoryConsent,MemoryItem,MemoryNote} from '../types/memory'
 import type {Contribution,ReleaseDecision,ReleaseState} from '../types/lab-evaluation'
 import type {SopDraft,SopPair,SopSelection,SopTemplate,SopVersion} from '../types/sop'
 import {http} from './http'
 import {session} from './session'
+import {ollamaThinkingPreference} from './ollama-preference'
 import type {ResearchExecution} from '../types/execution'
 import {demoRequest} from './demo'
 import {cleanParams} from './utils'
@@ -14,7 +16,16 @@ import type {ClaimReviewRecord} from '../types/claim-review'
 import type {SharedReviewSummary} from '../types/research'
 import type {AnalysisResult,AnalysisSharing,DocumentSummary,EvidenceRecord,Health,PageResult,PaperSummary,ReviewResult,ReviewSharing,ReviewComparison,SearchPaper,VenueSummary,TaskInfo,HttpBackend,ModelCheckMode} from '../types/research'
 export const mode=()=>session.enabled?'api':localStorage.getItem('rp-data-mode')||import.meta.env.VITE_DATA_MODE||'demo'
-async function request<T>(method:string,path:string,data?:unknown,params?:Record<string,unknown>):Promise<T>{const cleanedParams=cleanParams(params);if(mode()==='demo')return demoRequest<T>(method,path,data,cleanedParams);return(await http.request<T>({method,url:path,data,params:cleanedParams,...(data instanceof FormData?{timeout:120000}:path.startsWith('/venues/')?{timeout:240000}:path==='/agent/chat'?{timeout:600000}:{})})).data}
+async function request<T>(method:string,path:string,data?:unknown,params?:Record<string,unknown>):Promise<T>{
+  const cleanedParams=cleanParams(params)
+  if(mode()==='demo')return demoRequest<T>(method,path,data,cleanedParams)
+  const thinking = /^\/(agent|analyses|reviews|system|translations)(\/|$)/.test(path) ? ollamaThinkingPreference() : undefined
+  return (await http.request<T>({
+    method,url:path,data,params:cleanedParams,
+    ...(thinking === undefined ? {} : {headers: {'X-RP-Ollama-Thinking': String(thinking)}}),
+    ...(data instanceof FormData?{timeout:120000}:path.startsWith('/venues/')?{timeout:240000}:path==='/agent/chat'?{timeout:600000}:{}),
+  })).data
+}
 export const api={
  researchSops:()=>request<{templates:SopTemplate[];items:SopVersion[]}>('GET','/sops'),
  createSop:(body:SopDraft)=>request<SopVersion>('POST','/sops',body),
@@ -91,6 +102,9 @@ export const api={
  startPlanReport:(id:string,execution:string,body:{research_question:string;comparison_dimensions:string[]})=>request<{task_id:string;report_id:string;reused:boolean}>('POST',`/agent/plans/${encodeURIComponent(id)}/executions/${encodeURIComponent(execution)}/reports`,body),
  planReports:(id:string,execution:string)=>request<{items:unknown[]}>('GET',`/agent/plans/${encodeURIComponent(id)}/executions/${encodeURIComponent(execution)}/reports`),
  health:()=>request<Health>('GET','/system/health'),
+  modelConfiguration:()=>request<ModelConfigurationState>('GET','/system/model-config'),
+  saveModelConfiguration:(settings:ModelConfiguration|null,expected_revision:string|null,api_key?:string)=>
+    request<ModelConfigurationState>('PUT','/system/model-config',{settings,expected_revision,api_key}),
  latestModelCheck:(p:{mode:ModelCheckMode;http_backend?:HttpBackend})=>request<TaskInfo|null>('GET','/system/model-check',undefined,p),
  startModelCheck:(body:{mode:ModelCheckMode;http_backend?:HttpBackend;timeout?:number})=>request<{task_id:string;reused?:boolean}>('POST','/system/model-check',body),
  search:(p:Record<string,unknown>)=>request<PageResult<SearchPaper>>('GET','/papers/search',undefined,p),

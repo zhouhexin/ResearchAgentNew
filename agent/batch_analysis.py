@@ -42,7 +42,8 @@ def split_context(context, batch_size=2, max_chars=4000):
     return batches
 
 
-def plan_fingerprint(context, batches, *, model, base_url, method, scope, batch_size=None, max_chars=None):
+def plan_fingerprint(context, batches, *, model, base_url, method, scope, batch_size=None, max_chars=None,
+                     request_options=None):
     data = {'version': 'batch-analysis-v1', 'prompt': SYSTEM_PROMPT,
             'schema': PaperAnalysis.model_json_schema(), 'model': model, 'base_url': base_url,
             'method': method, 'scope': scope, 'batch_size': batch_size, 'max_chars': max_chars, 'paper_id': context.paper_id,
@@ -52,6 +53,8 @@ def plan_fingerprint(context, batches, *, model, base_url, method, scope, batch_
                          'section': source.section_hint, 'source': source.source_url}
                         for key, source in batch.sources.items()] for batch in batches]}
     if scope=='fast':data['reading_selection']=context.reading_selection
+    if request_options is not None:
+        data['request_options'] = request_options
     return hashlib.sha256(json.dumps(data, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
 

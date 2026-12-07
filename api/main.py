@@ -3,6 +3,8 @@ from contextlib import asynccontextmanager
 
 from dotenv import load_dotenv
 from fastapi import FastAPI
+from fastapi.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
 
 import os
 
@@ -15,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 load_dotenv(ROOT / ".env")
 
 from storage import lab
-from api import lab_auth, lab_memory, lab_evaluation, lab_sops
+from api import lab_auth, lab_memory, lab_evaluation, lab_sops, model_configuration
 
 from api.papers import router as papers_router
 from api.documents import router as documents_router
@@ -43,7 +45,9 @@ from api.report_checks import router as report_checks_router
 from api.review_drafts import router as review_drafts_router
 from api.dialogue_runs import router as dialogue_router
 from api.analyses import model_settings
-from agent.llm_runtime import model_http_backend, model_name
+from agent.llm_runtime import (
+    OLLAMA_THINKING, WEB_MODEL_CONFIG, model_env, model_http_backend, model_name, model_request_options, web_credential_id,
+)
 
 
 @asynccontextmanager
@@ -64,8 +68,39 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+@app.middleware("http")
+async def model_preference(request, call_next):
+    header = request.headers.get('x-rp-ollama-thinking')
+    if header not in {None, 'true', 'false'}:
+        return JSONResponse({'detail': 'Ollama 思考模式须为 true 或 false。'}, status_code=422)
+    path = request.url.path.rstrip('/')
+    diagnostic = path in {'/api/v1/system/health', '/api/v1/system/model-check'}
+    runs_model = request.method == 'POST' and any(
+        path == prefix or path.startswith(prefix + '/') for prefix in
+        ('/api/v1/agent', '/api/v1/analyses', '/api/v1/reviews', '/api/v1/translations/abstract'))
+    config = None
+    if diagnostic or runs_model:
+        try:
+            config = await run_in_threadpool(model_configuration.current_overrides)
+        except (OSError, ValueError):
+            return JSONResponse({'detail': {'code': 'MODEL_CONFIG_UNAVAILABLE',
+                'message': '无法使用已保存的模型配置，请在设置页修正或恢复环境默认值。'}}, status_code=503)
+    thinking_token = OLLAMA_THINKING.set(None if header is None else header == 'true')
+    config_token = WEB_MODEL_CONFIG.set(config)
+    try:
+        response = await call_next(request)
+    finally:
+        WEB_MODEL_CONFIG.reset(config_token)
+        OLLAMA_THINKING.reset(thinking_token)
+    if diagnostic:
+        response.headers.add_vary_header('X-RP-Ollama-Thinking')
+        response.headers['Cache-Control'] = 'private, no-store'
+    return response
+
+
 app.middleware("http")(lab_auth.boundary)
 app.include_router(lab_auth.router)
+app.include_router(model_configuration.router)
 app.include_router(lab_memory.router)
 app.include_router(lab_evaluation.router)
 app.include_router(lab_sops.router)
@@ -127,9 +162,14 @@ def system_health():
 
     model_error = None
     backend = None
+    thinking = None
+    thinking_default = None
     try:
         model_settings()
         backend = model_http_backend()
+        if backend == 'ollama':
+            thinking = model_request_options()['extra_body']['enable_thinking']
+            thinking_default = model_env('LLM_ENABLE_THINKING').strip().lower() == 'true'
     except ValueError as exc:
         model_error = str(exc)
     return {
@@ -138,5 +178,8 @@ def system_health():
         "model_configured": model_error is None,
         "model_name": model_name() if model_error is None else None,
         "model_http_backend": backend,
+        "ollama_thinking": thinking,
+        "ollama_thinking_default": thinking_default,
+        "web_model_credential": bool(web_credential_id()),
         "model_configuration_error": model_error,
     }

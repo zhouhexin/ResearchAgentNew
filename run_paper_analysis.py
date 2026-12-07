@@ -46,7 +46,7 @@ def main():
     parser.add_argument("--max-chars", type=int, default=int(os.getenv("ANALYSIS_BATCH_MAX_CHARS", "4000")), help="每批原文字符预算")
     parser.add_argument("--retries", "--batch-retries", type=int, default=int(os.getenv("ANALYSIS_BATCH_RETRIES", "1")), help="每批额外尝试次数，默认 1")
     parser.add_argument("--no-proxy", action="store_true", help="不使用环境变量中的代理；同时不读取环境证书配置")
-    parser.add_argument('--http-backend', choices=['sdk', 'requests'], default=None, help='选择 HTTP 传输，用相同真实分析对照连接问题')
+    parser.add_argument('--http-backend', choices=['sdk', 'requests', 'ollama'], default=None, help='选择 HTTP 传输，用相同真实分析对照连接问题')
     args = parser.parse_args()
     if args.structured and not args.check_llm:
         parser.error('--structured 须配合 --check-llm 使用')
@@ -62,7 +62,8 @@ def main():
         "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy", "OPENAI_PROXY"
     ) if os.getenv(key)]
     validate_model_configuration()
-    codex = model_provider() == 'codex'
+    provider = model_provider()
+    codex = provider == 'codex'
     print(f"{'Codex 单次调用时限' if codex else '读取超时'}：{timeout:g} 秒；每批额外重试：{args.retries} 次", flush=True)
     print("代理：" + ("已禁用环境代理" if not trust_env else
           ("检测到 " + ", ".join(proxy_names) if proxy_names else "未检测到代理环境变量")), flush=True)
@@ -71,6 +72,8 @@ def main():
     if not codex:
         print('思考模式：' + ('使用模型服务默认值' if thinking is None else '开启' if thinking else '关闭'), flush=True)
         print(f"最大输出 Token：{options.get('max_tokens', '使用模型服务默认值')}", flush=True)
+    if provider == 'ollama':
+        print(f"Ollama 上下文 Token：{options['num_ctx']}；温度：{options['temperature']:g}", flush=True)
     print('模型：' + model_name(), flush=True)
     print('连接方式：' + model_http_backend(args.http_backend), flush=True)
     if args.check_llm:
@@ -124,7 +127,8 @@ def main():
     method = os.getenv("STRUCTURED_OUTPUT_METHOD", "json_schema")
     fingerprint = plan_fingerprint(context, batches, model=model_name(),
         base_url=model_endpoint(), method=method, scope=scope,
-        batch_size=args.batch_size, max_chars=args.max_chars)
+        batch_size=args.batch_size, max_chars=args.max_chars,
+        request_options=options if provider == 'ollama' else None)
     store = AnalysisBatchStore(ROOT / "outputs" / "api_tasks.sqlite3")
     run_key = fingerprint + '_' + uuid4().hex if args.restart else (store.latest_run(fingerprint) or fingerprint)
     store.prepare(run_key, fingerprint, batches)

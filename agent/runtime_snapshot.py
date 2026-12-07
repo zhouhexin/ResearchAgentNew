@@ -9,7 +9,7 @@ import tempfile
 from typing import Literal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 
 ROOT = Path(__file__).resolve().parents[1]
 IDENTITY_KEY = ROOT/'outputs/runtime_identity.key'
@@ -88,16 +88,16 @@ class FrozenModel(BaseModel):
 
 class RuntimeSnapshot(FrozenModel):
     protocol: Literal['runtime-snapshot-v1'] = 'runtime-snapshot-v1'
-    provider: Literal['openai','codex']
+    provider: Literal['openai','codex','ollama']
     model: str = Field(min_length=1)
     endpoint: str
-    backend: Literal['sdk','requests','codex']
+    backend: Literal['sdk','requests','codex','ollama']
     read_timeout: float = Field(gt=0, allow_inf_nan=False)
     retries: int = Field(ge=0, strict=True)
     trust_env: bool
     max_output_tokens: int | None = Field(default=None,gt=0,strict=True)
     enable_thinking: bool | None = None
-    credential_ref: Literal['env:LLM_API_KEY','codex-managed-login']
+    credential_ref: Literal['env:LLM_API_KEY','codex-managed-login','ollama-unauthenticated','web:model-api-key']
     credential_identity: str = Field(pattern=r'^[0-9a-f]{64}$')
     network_identity: str = Field(pattern=r'^[0-9a-f]{64}$')
     codex_executable: str | None = None
@@ -105,19 +105,45 @@ class RuntimeSnapshot(FrozenModel):
     codex_cli_version: str | None = None
     codex_path_identity: str | None = None
     codex_system_proxy: bool = False
+    ollama_num_ctx: int | None = Field(default=None, gt=0, strict=True)
+    ollama_temperature: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+
+    @model_serializer(mode='wrap')
+    def serialize(self, handler):
+        fields = handler(self)
+        # 保持既有 OpenAI/Codex 快照的序列化和 ID。
+        if self.provider != 'ollama':
+            fields.pop('ollama_num_ctx', None)
+            fields.pop('ollama_temperature', None)
+        return fields
 
     @model_validator(mode='after')
     def valid(self):
         parsed = urlsplit(self.endpoint)
         if parsed.username or parsed.password or parsed.query or parsed.fragment:
             raise ValueError('模型地址不能携带凭据、查询参数或片段。')
+        if self.provider != 'ollama' and (self.ollama_num_ctx is not None or self.ollama_temperature is not None):
+            raise ValueError('本快照的模型连接方式不使用 Ollama 参数。')
         if self.provider=='codex':
             if (self.backend!='codex' or self.endpoint!='codex://chatgpt'
                     or self.credential_ref!='codex-managed-login' or not self.codex_executable
                     or not self.codex_executable_sha256 or not self.codex_cli_version or not self.codex_path_identity):
                 raise ValueError('Codex 快照配置不完整。')
-        elif self.backend=='codex' or self.credential_ref!='env:LLM_API_KEY' or parsed.scheme not in {'http','https'} or not parsed.hostname:
-            raise ValueError('API 快照配置不完整。')
+        elif self.provider == 'ollama':
+            from agent.ollama_model import validate_ollama_endpoint
+            validate_ollama_endpoint(self.endpoint)
+            if (self.backend != 'ollama' or self.credential_ref != 'ollama-unauthenticated'
+                    or any(value is None for value in (self.ollama_num_ctx, self.ollama_temperature,
+                                                       self.enable_thinking, self.max_output_tokens))):
+                raise ValueError('Ollama 快照配置不完整。')
+        else:
+            from agent.web_model_credentials import CREDENTIAL_REF, validate_public_endpoint
+            if self.credential_ref == CREDENTIAL_REF:
+                validate_public_endpoint(self.endpoint)
+                if self.backend != 'sdk' or self.trust_env:
+                    raise ValueError('网页 API 快照须使用 SDK 直连。')
+            elif self.backend not in {'sdk','requests'} or self.credential_ref!='env:LLM_API_KEY' or parsed.scheme not in {'http','https'} or not parsed.hostname:
+                raise ValueError('API 快照配置不完整。')
         return self
 
     @property
@@ -126,11 +152,14 @@ class RuntimeSnapshot(FrozenModel):
 
 
 def capture_runtime(*, read_timeout, retries=0, trust_env=True, http_backend=None, max_output_tokens=None):
-    from agent.llm_runtime import model_provider, model_http_backend, model_request_options
+    from agent.llm_runtime import effective_output_limit, model_api_key, model_env, model_provider, model_http_backend, model_request_options, web_credential_id
     provider = model_provider()
     backend = model_http_backend(http_backend)
     options = model_request_options()
-    limit = max_output_tokens if max_output_tokens is not None else options.get('max_tokens')
+    limit = effective_output_limit(provider, options, max_output_tokens)
+    web_credential = web_credential_id() if provider == 'openai' else None
+    if web_credential:
+        trust_env = False
     network = network_config(trust_env)
     fields = dict(provider=provider,backend=backend,read_timeout=read_timeout,retries=retries,trust_env=trust_env,
         max_output_tokens=limit,network_identity=identity(network,create=True))
@@ -145,12 +174,19 @@ def capture_runtime(*, read_timeout, retries=0, trust_env=True, http_backend=Non
             codex_executable=str(path),codex_executable_sha256=sha256(path.read_bytes()).hexdigest(),
             codex_cli_version=codex_tool_version(path), codex_path_identity=identity(os.getenv('PATH'),create=True),
             codex_system_proxy=use_system_proxy(trust_env), max_output_tokens=None, retries=0)
+    elif provider == 'ollama':
+        fields.update(model=model_env('LLM_MODEL').strip(), endpoint=model_env('LLM_BASE_URL'),
+                      credential_ref='ollama-unauthenticated', credential_identity=identity('ollama-unauthenticated'),
+                      enable_thinking=options['extra_body']['enable_thinking'],
+                      ollama_num_ctx=options['num_ctx'], ollama_temperature=options['temperature'])
     else:
-        model,key = os.getenv('LLM_MODEL',''),os.getenv('LLM_API_KEY','')
+        from agent.web_model_credentials import CREDENTIAL_REF
+        model,key = model_env('LLM_MODEL'),model_api_key()
         if not model or not key:
             raise ValueError('请配置 LLM_MODEL 与 LLM_API_KEY。')
-        fields.update(model=model,endpoint=os.getenv('LLM_BASE_URL') or 'https://api.openai.com/v1',
-            credential_ref='env:LLM_API_KEY',credential_identity=identity(key,create=True),
+        fields.update(model=model,endpoint=model_env('LLM_BASE_URL') or 'https://api.openai.com/v1',
+            credential_ref=CREDENTIAL_REF if web_credential else 'env:LLM_API_KEY',
+            credential_identity=web_credential or identity(key,create=True),
             enable_thinking=options.get('extra_body',{}).get('enable_thinking'))
     return RuntimeSnapshot(**fields)
 
@@ -162,10 +198,17 @@ def resolve_runtime(snapshot):
     if not hmac.compare_digest(snapshot.network_identity,identity(network)):
         raise RuntimeUnavailable('网络或登录目录配置已变化，原运行快照不可恢复。')
     if snapshot.provider=='openai':
+        from agent.web_model_credentials import CREDENTIAL_REF, resolve_credential
+        if snapshot.credential_ref == CREDENTIAL_REF:
+            return snapshot, resolve_credential(snapshot.endpoint, snapshot.credential_identity)
         key = os.getenv('LLM_API_KEY','')
         if not key or not hmac.compare_digest(snapshot.credential_identity,identity(key)):
             raise RuntimeUnavailable('原模型凭据不可用或已轮换，请显式建立新任务。')
         return snapshot,key
+    if snapshot.provider == 'ollama':
+        if not hmac.compare_digest(snapshot.credential_identity, identity('ollama-unauthenticated')):
+            raise RuntimeUnavailable('Ollama 快照的连接身份无法核对。')
+        return snapshot, None
     path = Path(snapshot.codex_executable)
     if not path.is_file() or sha256(path.read_bytes()).hexdigest()!=snapshot.codex_executable_sha256:
         raise RuntimeUnavailable('原 Codex 执行文件已改变，不能静默恢复。')

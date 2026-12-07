@@ -100,13 +100,14 @@ def digest(path):
 
 
 def copy_state(source, destination, *, root=True):
+    from agent.web_model_credentials import DIRECTORY as MODEL_CREDENTIALS
     destination.mkdir(mode=0o700)
     if not source.exists():
         return
     for item in source.iterdir():
         if item.is_symlink():
             raise ValueError('状态目录含符号链接，请核对后再备份。')
-        if (root and item.name in {'restored-pdfs', 'uploads', RESTORE_RECEIPT}) or item.name.endswith(('-wal', '-shm', '-journal')):
+        if (root and item.name in {'restored-pdfs', 'uploads', RESTORE_RECEIPT, MODEL_CREDENTIALS}) or item.name.endswith(('-wal', '-shm', '-journal')):
             continue
         target = destination / item.name
         if item.is_dir():

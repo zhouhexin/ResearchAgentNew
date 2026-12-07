@@ -13,7 +13,7 @@ from openai import APIConnectionError, APIStatusError, APITimeoutError
 from pydantic import BaseModel, ConfigDict, Field
 
 from agent.codex_model import CodexExecutionError
-from agent.llm_runtime import analysis_llm, model_name, model_http_backend, model_endpoint
+from agent.llm_runtime import analysis_llm, model_cache_identity, model_name, model_http_backend
 from agent.model_diagnostics import model_connection_diagnostic, model_timeout_diagnostic
 from agent.research_planner import (PLAN_VERSION, PLANNING_PROMPT, ResearchPlan, ResearchPlanningError,
                                     build_planning_graph, planning_capabilities, validate_research_plan)
@@ -167,7 +167,7 @@ def start_planning_with_memory(body: PlanRequest, background_tasks: BackgroundTa
             raise ValueError('RESEARCH_PLAN_MAX_OUTPUT_TOKENS 必须为正整数') from None
         if settings['output_tokens'] < 1:
             raise ValueError('RESEARCH_PLAN_MAX_OUTPUT_TOKENS 必须为正整数')
-        key_parts = [goal, today.isoformat(), binding.metadata if binding else [model_name(), model_endpoint()], settings['method'],
+        key_parts = [goal, today.isoformat(), binding.metadata if binding else model_cache_identity(), settings['method'],
                      PLAN_VERSION, PLANNING_PROMPT, ResearchPlan.model_json_schema(), settings['output_tokens']]
         if memory:
             key_parts.append(memory)

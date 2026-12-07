@@ -13,7 +13,7 @@ from api import tasks,reviews
 from api import runtime_bindings, provenance
 from agent.runtime_snapshot import RuntimeUnavailable
 from api.research_execution import initialize as initialize_execution,read_execution,public_run
-from agent.llm_runtime import model_name,model_endpoint
+from agent.llm_runtime import model_cache_identity
 
 router=APIRouter(prefix='/api/v1/agent/plans',tags=['计划比较与综述'])
 ACTIVE={'queued','running'}
@@ -156,7 +156,7 @@ def start_report(plan_id:str,execution_id:str,body:ReportRequest,background_task
         output_tokens=binding.settings['output_tokens'] if binding else reviews.review_output_tokens()
     except RuntimeUnavailable as exc:raise runtime_bindings.unavailable(exc) from None
     except ValueError as exc:raise HTTPException(422,detail=str(exc)) from None
-    key=hashlib.sha256(json.dumps([execution_id,selected.model_dump(),body.model_dump(),binding.metadata if binding else [model_name(),model_endpoint()],settings['method'],reviews.WRITING_PROFILE,output_tokens],sort_keys=True).encode()).hexdigest()
+    key=hashlib.sha256(json.dumps([execution_id,selected.model_dump(),body.model_dump(),binding.metadata if binding else model_cache_identity(),settings['method'],reviews.WRITING_PROFILE,output_tokens],sort_keys=True).encode()).hexdigest()
     try:
         with tasks.connection() as db:
             initialize(db);db.execute('BEGIN IMMEDIATE')

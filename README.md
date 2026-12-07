@@ -25,6 +25,7 @@
 | 怎样在论文分析页面发起辅助评审、查看依据并继续失败项？ | [网页辅助评审与验收步骤](docs/CLAIM_REVIEW_GUIDE.md#7-网页辅助评审) |
 | 怎样打开浏览器页面？ | [前端使用说明](web/README.md) |
 | 怎样配置实验室成员账号、共享文献和任务队列？ | [实验室工作台首版](docs/LAB_WORKSPACE.md) |
+| 怎样在腾讯云服务器上构建前端并部署工作台？ | [腾讯云部署指南](docs/TENCENT_CLOUD_DEPLOYMENT.md) |
 | 以后连接页面和 Python 时，需要传哪些数据？ | [接口说明](web/API_CONTRACT.md) |
 
 第一次使用，先读本页，再读“项目说明”。接口说明可以等到开发网页连接功能时再看。
@@ -183,8 +184,41 @@ CLI 失败时从 JSON 失败事件提取安全诊断，区分 DNS、代理、TLS
 仅保留阶段、域名、状态码、退出码和代理环境变量名称，不保存异常原文、完整 URL 或令牌。
 `run_paper_analysis.py` 将安全诊断打印到终端并保存至 `outputs/codex_diagnostic.json`，页面任务的 `error.diagnostic` 提供同样的详情。
 `diagnose_llm.py` 和 `--http-backend sdk/requests` 仅适用于 API 模式。
-现有 `run_agent.py` 工具调用 Agent 仍使用兼容 API 配置，不经过此文本分析桥接。
+Codex 模式下，`run_agent.py` 工具调用 Agent 使用兼容 API 配置。
 回到原有模型服务时，设置 `LLM_PROVIDER=openai` 并保留原 API 配置后重启。
+
+### Ollama 原生接口
+
+在真实 API 模式的 **设置 → 模型配置** 中选择 **Ollama 原生接口**，可分别填写 IP 地址和端口，并选择 HTTP 或 HTTPS。页面自动使用 `/api/chat` 路径。
+同一表单也可以修改模型标识、上下文、输出上限、温度和请求超时。
+保存后，新发起的网页任务使用这份配置，任务快照保留入队时的设置。「恢复环境默认值」切回 `.env`，命令行继续读取 `.env`。
+实验室模式由管理员管理共享配置，单用户模式可在后端所在电脑操作。已有的个人思考偏好优先于共享默认值，可在模型连接检测中恢复跟随默认值。
+在同一表单选择 **闭源模型 API（OpenAI 兼容）**，填写服务商的 HTTPS 基础地址、模型标识和 API Key。地址可以带端口，例如 `https://api.example.com:8443/v1`。再次保存同一地址时，API Key 留空可沿用原凭据。
+网页凭据保存在服务端，运行快照只记录凭据引用。密钥轮换后，已有任务仍绑定原凭据版本。实验室状态备份不包含网页凭据，恢复后可在配置页重新填写新任务所用的密钥。通过 `.env` 配置的兼容 API 也可作为环境默认值使用。
+Ollama 可使用公网 IPv4、默认本机接口或服务端环境中配置的地址。Codex 继续复用后端所在系统账号的登录。
+
+在 `.env` 设置服务地址和模型，然后重启 API 与 Worker。地址填写完整的 `/api/chat` 路径。
+
+```dotenv
+LLM_PROVIDER=ollama
+LLM_BASE_URL=http://127.0.0.1:11434/api/chat
+LLM_MODEL=qwen3.8:27b-q4_K_M
+LLM_ENABLE_THINKING=false
+OLLAMA_NUM_CTX=8192
+OLLAMA_TEMPERATURE=0.7
+LLM_MAX_OUTPUT_TOKENS=512
+```
+
+应用使用非流式请求。论文分析和综述的结构化请求通过 `format` 传递 JSON Schema，结果继续经过本地结构与原文核验。
+`设置 → 模型连接检测 → 思考模式` 可为当前浏览器发起的新任务设置思考模式。实验室模式按登录账号保存偏好。
+最终设置随任务运行快照保存，命令行使用 `.env` 默认值。
+`LLM_MAX_OUTPUT_TOKENS` 是全局上限，任务可使用更低的单次上限。长综述或研究计划可能需要提高上下文和输出预算。
+可以先验证普通对话，再验证结构与引文。
+
+```bash
+python run_paper_analysis.py --check-llm --timeout 60
+python run_paper_analysis.py --check-llm --structured --timeout 120
+```
 
 ### API 连接和原文核验
 

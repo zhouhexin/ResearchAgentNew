@@ -17,7 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
-from agent.llm_runtime import analysis_llm, model_name, model_endpoint, model_http_backend
+from agent.llm_runtime import analysis_llm, model_cache_identity, model_name, model_http_backend
 from agent.codex_model import CodexExecutionError
 from agent.model_diagnostics import model_connection_diagnostic, model_timeout_diagnostic
 from api.analyses import model_settings, safe_source
@@ -210,7 +210,7 @@ def start_question_suggestions(body: ReviewSelection, background_tasks: Backgrou
         binding = runtime_bindings.restore(bundle, 'questions') if bundle else None
         settings = binding.settings if binding else model_settings()
         versions = sorted((paper.paper_id, snapshot['id']) for paper, snapshot in zip(papers, snapshots))
-        key = hashlib.sha256(json.dumps([versions, binding.metadata if binding else [model_name(), model_endpoint()], settings['method'],
+        key = hashlib.sha256(json.dumps([versions, binding.metadata if binding else model_cache_identity(), settings['method'],
                                         QUESTION_PROMPT, QuestionSuggestions.model_json_schema()], ensure_ascii=False, sort_keys=True).encode()).hexdigest()
         task = create_task(task_type='review_questions', stage='等待推荐研究问题', deduplicate=True, dedup_key=key,
                            metadata={'paper_ids': [p.paper_id for p in papers], 'analysis_ids': [s['id'] for s in snapshots],
@@ -389,7 +389,7 @@ def create_review(body,background_tasks,research_context=None):
             settings['output_tokens'] = review_output_tokens()
         versions = sorted((p.paper_id, s['id']) for p, s in zip(papers, snapshots))
         key = hashlib.sha256(json.dumps([versions, body.topic, body.source_question_task_id,
-            binding.metadata if binding else [model_name(), model_endpoint()], WRITING_PROFILE, settings['output_tokens']], ensure_ascii=False).encode()).hexdigest()
+            binding.metadata if binding else model_cache_identity(), WRITING_PROFILE, settings['output_tokens']], ensure_ascii=False).encode()).hexdigest()
         if research_context:key=hashlib.sha256(json.dumps([key,research_context],ensure_ascii=False,sort_keys=True).encode()).hexdigest()
         task = create_task(task_type='review_generation', stage='等待生成比较矩阵与综述', deduplicate=True, dedup_key=key,
                            metadata={'paper_ids': body.paper_ids, 'analysis_ids': [s['id'] for s in snapshots], 'topic': body.topic,

@@ -59,8 +59,8 @@ def http_probe(timeout):
 
 
 def run_diagnostics(*, attempts=2, timeout=15, emit=print):
-    if model_provider() == 'codex':
-        raise ValueError('当前为 Codex 模式，此脚本仅对照 API 网络。请运行 python run_paper_analysis.py --check-llm --structured --timeout 120。')
+    if model_provider() != 'openai':
+        raise ValueError('此脚本对照兼容 API 的 SDK/requests 传输。请运行 python run_paper_analysis.py --check-llm --structured --timeout 120。')
     for name in ('LLM_MODEL', 'LLM_API_KEY', 'LLM_BASE_URL'):
         if not os.getenv(name):
             raise ValueError(f'请配置 {name}')

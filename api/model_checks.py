@@ -13,7 +13,7 @@ from openai import APIConnectionError, APIStatusError, APITimeoutError
 from pydantic import BaseModel, ConfigDict, Field
 
 from agent.analysis_validator import EvidenceValidationError
-from agent.llm_runtime import analysis_llm, model_http_backend, model_request_options, model_name, model_endpoint, model_provider
+from agent.llm_runtime import analysis_llm, model_env, model_http_backend, model_request_options, model_name, model_endpoint, model_provider, web_credential_id
 from agent.codex_model import CodexExecutionError
 from agent.model_check import check_structured_analysis
 from agent.model_diagnostics import model_connection_diagnostic, model_timeout_diagnostic
@@ -24,7 +24,7 @@ from api.tasks import connection, create_task, update_task
 router = APIRouter(prefix='/api/v1/system', tags=['模型诊断'])
 logger = logging.getLogger(__name__)
 CheckMode = Literal['chat', 'structured']
-HttpBackend = Literal['sdk', 'requests', 'codex']
+HttpBackend = Literal['sdk', 'requests', 'codex', 'ollama']
 
 
 class ModelCheckRequest(BaseModel):
@@ -36,10 +36,15 @@ class ModelCheckRequest(BaseModel):
 
 def configuration_fingerprint(backend):
     options = model_request_options()
+    provider = model_provider()
     # 密钥仅参与不可逆摘要，原值不进入任务记录、日志或浏览器。
-    values = ([model_provider(), model_name(), model_endpoint(), os.getenv('CODEX_CLI_PATH', ''), os.getenv('CODEX_USE_SYSTEM_PROXY', 'true')]
-              if model_provider() == 'codex' else
-              [os.getenv(name, '') for name in ('LLM_MODEL', 'LLM_BASE_URL', 'LLM_API_KEY', 'STRUCTURED_OUTPUT_METHOD')])
+    if provider == 'ollama':
+        values = [provider, model_name(), model_endpoint(), model_env('STRUCTURED_OUTPUT_METHOD')]
+    elif provider == 'codex':
+        values = [provider, model_name(), model_endpoint(), os.getenv('CODEX_CLI_PATH', ''),
+                  os.getenv('CODEX_USE_SYSTEM_PROXY', 'true')]
+    else:
+        values = [model_name(), model_endpoint(), web_credential_id() or os.getenv('LLM_API_KEY', ''), model_env('STRUCTURED_OUTPUT_METHOD')]
     return hashlib.sha256(json.dumps([values, backend, options], sort_keys=True).encode()).hexdigest()
 
 
@@ -111,9 +116,12 @@ def start_model_check(body: ModelCheckRequest, background_tasks: BackgroundTasks
         settings = model_settings()
         backend = model_http_backend(body.http_backend)
         fingerprint = configuration_fingerprint(backend)
+        preference = ({'ollama_thinking': model_request_options()['extra_body']['enable_thinking']}
+                      if backend == 'ollama' else {})
         task = create_task(task_type='model_diagnostic', stage='等待模型检测', deduplicate=True,
                            dedup_key=f'{fingerprint}:{body.mode}:{body.timeout:g}', metadata={
                                'model_name': model_name(), 'http_backend': backend,
+                               **preference,
                                'check_mode': body.mode, 'read_timeout': body.timeout,
                                'structured_output_method': settings['method'], 'configuration_fingerprint': fingerprint})
         if not task.get('_reused'):

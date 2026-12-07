@@ -32,7 +32,8 @@ def codex_executable():
 
 
 def configured_codex_model():
-    model = os.getenv('CODEX_MODEL', '').strip()
+    from agent.llm_runtime import model_env
+    model = model_env('CODEX_MODEL').strip()
     return (model.lower() if model.lower().startswith('gpt-') else model) or None
 
 

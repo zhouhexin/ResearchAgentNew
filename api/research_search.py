@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field
 import requests
 
 from agent.codex_model import CodexExecutionError
-from agent.llm_runtime import analysis_llm, model_name, model_endpoint
+from agent.llm_runtime import analysis_llm, model_cache_identity, model_name
 from agent.model_diagnostics import model_connection_diagnostic, model_timeout_diagnostic
 from agent.research_search import SEARCH_VERSION, SCREEN_PROMPT, ScreeningBatch, ScreeningError, build_search_graph
 from api.analyses import model_settings
@@ -175,7 +175,7 @@ def start_search(plan_id: str, body: SearchRequest, background_tasks: Background
             binding = runtime_bindings.restore(bundle, 'search') if bundle else None
             settings = binding.settings if binding else model_settings()
             fingerprint = hashlib.sha256(json.dumps([SEARCH_VERSION, SCREEN_PROMPT, ScreeningBatch.model_json_schema(),
-                binding.metadata if binding else [model_name(), model_endpoint()], settings['method'], body.per_query], sort_keys=True).encode()).hexdigest()
+                binding.metadata if binding else model_cache_identity(), settings['method'], body.per_query], sort_keys=True).encode()).hexdigest()
             plan = saved['plan']
             actions = [step['action'] for step in plan['steps']]
             if 'search_papers' not in actions or 'screen_papers' not in actions or not plan['search_queries']:
