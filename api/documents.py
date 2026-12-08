@@ -14,6 +14,8 @@ from storage.db_models import DocumentChunkRecord, PaperDocumentRecord, PaperRec
 router = APIRouter(prefix="/api/v1", tags=["原文证据"])
 
 
+# Some embedded PDF viewers forward the page fragment as a percent-encoded path.
+@router.get("/documents/{document_id:int}/file#page={page:int}&toolbar=1", include_in_schema=False)
 @router.get("/documents/{document_id:int}/file")
 def get_document_file(document_id: int):
     engine = None

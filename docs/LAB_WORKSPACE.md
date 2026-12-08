@@ -8,7 +8,9 @@
 
 API 和 Worker 使用同一份服务端配置，以及同一主机上的持久目录。为试用准备独立 PostgreSQL 数据库，复制已确认可共享的文献库及原始 PDF。个人模式的旧任务目录由原部署保留，初始成员工作区为空。
 
-配置 `RESEARCHPILOT_LAB_MODE=true`。将 `RESEARCHPILOT_LAB_ORIGIN` 设为浏览器访问的完整来源，例如 `https://research.example.edu`。在同一主机开发时可以设为 `http://127.0.0.1:5173`。可用 `RESEARCHPILOT_LAB_STATE_DIR` 指定持久目录，默认为 `outputs/lab`。生产前端使用 `VITE_LAB_MODE=true npm run build`，由同源 HTTPS 反向代理提供静态页面和 `/api`。代理后端绑定回环地址。API 和 Worker 都从同一份代码制品启动。
+配置 `RESEARCHPILOT_LAB_MODE=true`。将 `RESEARCHPILOT_LAB_ORIGIN` 设为浏览器访问的完整来源，例如 `https://research.example.edu`。在同一主机开发时可以设为 `http://127.0.0.1:5173`。可用 `RESEARCHPILOT_LAB_STATE_DIR` 指定持久目录，默认为 `outputs/lab`。生产前端使用 `VITE_LAB_MODE=true npm run build`，由同源反向代理提供静态页面和 `/api`。代理后端绑定回环地址。API 和 Worker 都从同一份代码制品启动。
+
+非回环 HTTP 需要在 `.env` 中显式设置 `RESEARCHPILOT_LAB_ALLOW_INSECURE_HTTP=true`，同时将来源设为实际的 `http://公网IP:端口`。该选项默认关闭，HTTP 请求会明文传输账号、会话和研究数据。 [公网 HTTP 部署步骤](TENCENT_CLOUD_DEPLOYMENT.md#使用公网-ip-和-http)
 
 固定运行配置需要工作副本的 Git 元数据。API 和 Worker 使用同一系统账号和启动环境。Codex 模式需显式设置 `CODEX_MODEL`。
 
@@ -36,6 +38,15 @@ python manage_lab.py worker
 运维通过 `python manage_lab.py status` 查看队列和预扣的模型调用数，通过 `disable-member`、`enable-member` 和 `reset-password` 管理账号。停用会撤销会话和队列执行许可。模型密钥保存在服务端。原文送往部署时配置的模型或外部服务前，由实验室确认材料的处理政策。
 
 密码使用 Python 标准库 `scrypt` 加盐存储。并发、排队、单次派发和成员日额度分别检查。
+
+## 邀请新成员注册
+
+1. 管理员登录后，进入「设置 → 实验室成员邀请」，点击「生成邀请码」并复制给新成员。
+2. 新成员打开登录页，点击「使用邀请码注册」，填写邀请码、账号和密码。注册成功后回到登录页，用刚创建的账号登录。
+
+邀请码自签发起 24 小时内有效，每个邀请码可开通一个普通成员账号。数据库只保存邀请码的哈希，签发和使用均有审计记录。恢复备份时，尚未使用的邀请码一并失效。
+
+已有部署升级后，在原实验室数据库和 schema 执行 `python manage_lab.py init` 补建 `lab_invitations`，重新构建发布前端并启动新版 API 和 Worker。首个管理员仍可通过 `create-member` 和 `set-member-role` 创建。
 
 ## 执行和恢复
 

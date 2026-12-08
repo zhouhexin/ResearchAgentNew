@@ -155,7 +155,10 @@ async function submit() {
       || ids.length > 5 || new Set(ids).size !== ids.length || ids.some(id => !Number.isInteger(id) || id < 1))) {
       throw new Error('请填写 1–5 个不重复的文献库论文编号。')
     }
-    requestId ??= crypto.randomUUID()
+    // getRandomValues is also available on HTTP origins outside localhost.
+    requestId ??= typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('')
     const response = await api.startDialogue(message, requestId, !selected && session.enabled && useMemory.value,
       !selected && session.enabled && useLabMemory.value,
       selected ? {id:selected.id,revision:selected.revision,preview:selected.preview,paper_ids:ids} : undefined)

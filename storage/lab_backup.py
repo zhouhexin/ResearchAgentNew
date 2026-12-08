@@ -213,6 +213,7 @@ def backup(destination):
 OPTIONAL_TABLE_GROUPS = [{model.__tablename__ for model in group} for group in (
     *lab.MEMORY_TABLE_PAIRS,
     (lab.MemoryConsent,),
+    (lab.Invitation,),
     (lab.EvaluationContribution, lab.EvaluationPartition, lab.AnswerRelease, lab.AnswerObservation),
     (lab.ResearchSop, lab.ResearchSopRevision),
 )]
@@ -347,6 +348,8 @@ def restore(source, schema, state):
                     with database_stage('restore_verify'):
                         validate_documents(restored, source / 'restored-pdfs')
                         restored.execute(lab.LoginSession.__table__.delete())
+                        invitations = lab.Invitation.__table__
+                        restored.execute(invitations.delete().where(invitations.c.redeemed_by.is_(None)))
                     shutil.copytree(source / 'state', state, dirs_exist_ok=True)
                     shutil.copytree(source / 'restored-pdfs', state / 'restored-pdfs')
                     write_json(state / RESTORE_RECEIPT, {'schema':schema, 'restore_id':restore_id})

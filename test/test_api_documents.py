@@ -214,6 +214,17 @@ def test_pdf_preview_and_byte_range(client, saved_pdf):
     assert records[0]['pdf_file_url'] is None
 
 
+def test_pdf_preview_accepts_encoded_page_fragment(client, saved_pdf):
+    url = '/api/v1/documents/10/file%23page=2&toolbar=1'
+    response = client.get(url)
+    assert response.status_code == 200
+    assert response.headers['content-type'] == 'application/pdf'
+    assert response.content == saved_pdf.read_bytes()
+    partial = client.get(url, headers={'Range': 'bytes=0-4'})
+    assert partial.status_code == 206 and partial.content == b'%PDF-'
+    assert client.get('/api/v1/documents/10/file%23unrecognized').status_code == 404
+
+
 def test_citation_opens_its_exact_document_and_pdf_page(client, saved_pdf):
     # 同篇论文最新的全文是文档 11（网页），引用必须指向原分析的 PDF 10。
     assert client.get('/api/v1/papers/1/documents').json()[0]['id'] == 11

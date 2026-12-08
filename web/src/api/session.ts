@@ -49,6 +49,18 @@ export async function login(username: string, password: string) {
   await loadSession()
 }
 
+export async function register(username: string, password: string, invitationCode: string) {
+  const {data} = await http.post<{username: string}>('/auth/register', {
+    username, password, invitation_code: invitationCode,
+  })
+  return data
+}
+
+export async function createInvitation() {
+  const {data} = await http.post<{invitation_code: string; expires_at: number}>('/auth/invitations')
+  return data
+}
+
 export async function logout() {
   await http.post('/auth/logout')
   forget()

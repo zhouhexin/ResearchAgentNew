@@ -108,6 +108,126 @@ def test_two_members_share_library_and_run_tools_with_private_results(lab_http):
     assert a.get('/api/v1/evaluation/capabilities').status_code == 404
 
 
+def test_encoded_pdf_preview_requires_a_lab_session(lab_http):
+    a, _, login, _, _, _ = lab_http
+    url = '/api/v1/documents/10/file%23page=1&toolbar=1'
+    assert a.get(url).status_code == 401
+    login(a, 'alpha')
+    response = a.get(url, headers={'Range': 'bytes=0-4'})
+    assert response.status_code == 206 and response.content == b'%PDF-'
+
+
+def test_admin_invitation_registers_one_member_and_preserves_audit(lab_http):
+    a, b, login, ids, _, Session = lab_http
+    issue = '/api/v1/auth/invitations'
+    register = '/api/v1/auth/register'
+    origin = {'Origin': ORIGIN}
+    password = 'new member test password'
+    lab_auth.update_member('bravo', role='admin')
+    assert a.post(issue, headers=origin).status_code == 401
+    assert a.post(issue, headers=login(a, 'alpha')).status_code == 403
+    admin = login(b, 'bravo')
+    assert b.post(issue, headers=origin).status_code == 403
+
+    created = b.post(issue, headers=admin)
+    assert created.status_code == 201 and created.headers['Cache-Control'] == 'private, no-store'
+    code = created.json()['invitation_code']
+    name = ' New-Member '
+    body = {'username': name, 'password': password, 'invitation_code': code}
+    with TestClient(a.app, base_url=ORIGIN) as invited:
+        invalid = invited.post(register, headers=origin, json={**body, 'role': 'admin'})
+        assert invalid.status_code == 422 and code not in invalid.text and password not in invalid.text
+        assert invited.post(register, headers={'Origin': 'http://other.test'}, json=body).status_code == 403
+        duplicate = invited.post(register, headers=origin, json={**body, 'username': 'alpha'})
+        assert duplicate.status_code == 409 and duplicate.json()['detail']['code'] == 'LAB_USERNAME_TAKEN'
+
+        registered = invited.post(register, headers=origin, json=body)
+        assert registered.status_code == 201 and registered.json() == {'username': 'new-member'}
+        repeated = invited.post(register, headers=origin, json={**body, 'username': 'other-member'})
+        assert repeated.status_code == 422 and repeated.json()['detail']['code'] == 'LAB_INVITE_INVALID'
+        logged_in = invited.post('/api/v1/auth/login', headers=origin,
+                                 json={'username': 'new-member', 'password': password})
+        member = logged_in.json()['user']
+        assert logged_in.status_code == 200 and member['role'] == 'member'
+
+    from sqlalchemy import select
+    with Session.begin() as db:
+        invitation = db.scalar(select(lab.Invitation))
+        assert invitation.digest == lab_auth.digest(code) and invitation.created_by == ids['bravo']
+        assert invitation.redeemed_by == member['id']
+        assert invitation.expires_at - invitation.created_at == lab_auth.INVITATION_SECONDS
+        events = db.scalars(select(lab.AuditEvent).where(lab.AuditEvent.target == invitation.id)).all()
+        assert {(event.action, event.actor) for event in events} == {
+            ('create_invitation', 'member:' + ids['bravo']), ('redeem_invitation', 'member:' + member['id'])}
+
+
+def test_expired_invitation_cannot_create_a_member(lab_http):
+    a, b, login, _, _, Session = lab_http
+    from sqlalchemy import select
+
+    lab_auth.update_member('bravo', role='admin')
+    issued = b.post('/api/v1/auth/invitations', headers=login(b, 'bravo'))
+    code = issued.json()['invitation_code']
+    with Session.begin() as db:
+        db.scalar(select(lab.Invitation)).expires_at = time.time() - 1
+    registration = a.post('/api/v1/auth/register', headers={'Origin': ORIGIN},
+                          json={'username': 'expired-user', 'password': 'valid member password', 'invitation_code': code})
+    assert registration.status_code == 422 and registration.json()['detail']['code'] == 'LAB_INVITE_INVALID'
+    with Session.begin() as db:
+        assert db.scalar(select(lab.Member.id).where(lab.Member.username == 'expired-user')) is None
+        assert db.scalar(select(lab.Invitation)).redeemed_by is None
+
+
+def test_concurrent_redemption_keeps_only_the_winning_member(tmp_path, monkeypatch):
+    from threading import Barrier
+    from fastapi import HTTPException
+    from sqlalchemy import select
+    from storage.database import Base, make_db
+
+    engine, Session = make_db(f'sqlite:///{tmp_path / "invitations.sqlite3"}')
+    Base.metadata.create_all(engine, tables=lab.TABLES)
+
+    @contextmanager
+    def transaction():
+        with Session.begin() as db:
+            yield db
+
+    monkeypatch.setattr(lab, 'transaction', transaction)
+    monkeypatch.setenv('RESEARCHPILOT_LAB_MODE', 'true')
+    issuer = lab_auth.create_member('invite-admin', 'administrator password', role='admin')
+    with lab.scope(lab.Actor(issuer, 'invite-admin', 'admin')):
+        invitation = lab_auth.create_invitation()
+
+    barrier = Barrier(2, timeout=10)
+    new_member = lab_auth.new_member
+
+    def wait_for_both(username, password):
+        member = new_member(username, password)
+        barrier.wait()
+        return member
+
+    monkeypatch.setattr(lab_auth, 'new_member', wait_for_both)
+
+    def redeem(username):
+        body = lab_auth.Registration(username=username, password='new member password',
+                                     invitation_code=invitation['invitation_code'])
+        try:
+            return lab_auth.redeem_invitation(body, username)['username']
+        except HTTPException as error:
+            assert error.detail['code'] == 'LAB_INVITE_INVALID'
+            return None
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(redeem, ('first-member', 'second-member')))
+        winners = [name for name in outcomes if name is not None]
+        assert len(winners) == 1
+        with Session.begin() as db:
+            assert list(db.scalars(select(lab.Member.username).where(lab.Member.role == 'member'))) == winners
+    finally:
+        engine.dispose()
+
+
 def memory_intent(recall, *terms, period='current', date=None):
     return {'deliverable':'answer','terms':['robot vision'],'clarification':None,
             'recall':recall,'memory_terms':list(terms), 'memory_time':{'period':period,'date':date}}
@@ -611,6 +731,51 @@ def test_browser_origin_uses_canonical_https_origin(monkeypatch):
     assert lab.origin() == 'https://research.example.edu'
 
 
+@pytest.mark.parametrize('setting', [None, 'false', 'yes'])
+def test_non_loopback_http_origin_requires_explicit_opt_in(monkeypatch, setting):
+    monkeypatch.setenv('RESEARCHPILOT_LAB_ORIGIN', 'http://203.0.113.10:8080')
+    if setting is None:
+        monkeypatch.delenv('RESEARCHPILOT_LAB_ALLOW_INSECURE_HTTP', raising=False)
+    else:
+        monkeypatch.setenv('RESEARCHPILOT_LAB_ALLOW_INSECURE_HTTP', setting)
+    with pytest.raises(ValueError, match='RESEARCHPILOT_LAB_ALLOW_INSECURE_HTTP=true'):
+        lab.origin()
+
+
+@pytest.mark.parametrize('origin', ['ftp://203.0.113.10:8080', 'http://203.0.113.10:8080/api/v1'])
+def test_http_opt_in_still_requires_a_valid_browser_origin(monkeypatch, origin):
+    monkeypatch.setenv('RESEARCHPILOT_LAB_ORIGIN', origin)
+    monkeypatch.setenv('RESEARCHPILOT_LAB_ALLOW_INSECURE_HTTP', 'true')
+    with pytest.raises(ValueError, match='HTTP 或 HTTPS 来源'):
+        lab.origin()
+
+
+@pytest.mark.parametrize('origin, secure', [('http://203.0.113.10:8080', False), ('https://203.0.113.10:8443', True)])
+def test_public_origin_starts_api_and_preserves_session_checks(lab_http, monkeypatch, origin, secure):
+    from api.main import app
+
+    monkeypatch.setenv('DATABASE_URL', 'postgresql+psycopg://localhost/lab_http_test')
+    monkeypatch.setenv('RESEARCHPILOT_LAB_ORIGIN', origin)
+    monkeypatch.setenv('RESEARCHPILOT_LAB_ALLOW_INSECURE_HTTP', 'true')
+    with TestClient(app, base_url=origin) as client:
+        login = client.post('/api/v1/auth/login', headers={'Origin': origin},
+                            json={'username': 'alpha', 'password': 'test member password'})
+        assert login.status_code == 200, login.text
+        cookie = login.headers['set-cookie'].lower()
+        assert ('; secure' in cookie) is secure
+        assert '; httponly' in cookie and '; samesite=strict' in cookie
+        assert client.get('/api/v1/auth/me').json()['user']['username'] == 'alpha'
+
+        csrf = {'X-Lab-CSRF': login.json()['csrf_token']}
+        wrong_port = origin.rsplit(':', 1)[0] + ':9000'
+        denied = client.post('/api/v1/auth/logout', headers={**csrf, 'Origin': wrong_port})
+        assert denied.status_code == 403 and denied.json()['detail']['code'] == 'LAB_ORIGIN_INVALID'
+        denied = client.post('/api/v1/auth/logout', headers={'Origin': origin})
+        assert denied.status_code == 403 and denied.json()['detail']['code'] == 'LAB_CSRF_INVALID'
+        assert client.post('/api/v1/auth/logout', headers={**csrf, 'Origin': origin}).status_code == 200
+        assert client.get('/api/v1/auth/me').json()['user'] is None
+
+
 def test_serve_restored_uses_same_settings_for_intake_api_and_worker(tmp_path, monkeypatch, capsys):
     import os
     from unittest.mock import MagicMock
@@ -804,6 +969,11 @@ def test_snapshot_round_trip_and_corruption_detection(lab_http, tmp_path, monkey
     result = lab_backup.backup(bundle)
     manifest = lab_backup.verify(bundle)
     assert result['rows']['lab_members'] == 2
+    assert manifest['rows'].pop('lab_invitations') == 0
+    (bundle / 'tables/lab_invitations.jsonl').unlink()
+    manifest['sha256'] = lab_backup.inventory(bundle)
+    (bundle / 'manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
+    assert lab_backup.verify(bundle) == manifest
     assert (bundle / 'restored-pdfs/10.pdf').read_bytes() == PDF
 
     metadata = MetaData()
@@ -995,6 +1165,9 @@ def test_postgres_backup_restores_without_overwriting_source(isolated_database_u
         db.add(PaperDocumentRecord(id=31, paper_id=80, source_url=pdf.as_uri(), source_type='pdf', parser='pymupdf',
                                    content='有证据', content_sha256=sha256('有证据'.encode()).hexdigest(), page_count=1))
         db.add(lab.LoginSession(digest='x' * 64, member_id=member, expires_at=time.time() + 200))
+        for identifier, redeemed_by in [('open-invite', None), ('used-invite', member)]:
+            db.add(lab.Invitation(id=identifier, digest=lab_auth.digest(identifier), created_by=member,
+                                  created_at=time.time(), expires_at=time.time() + 200, redeemed_by=redeemed_by))
     with lab.scope(lab.Actor(member, 'owner', 'member')):
         original = tasks.create_task()['id']
     lab_operations.set_intake(True)
@@ -1009,6 +1182,7 @@ def test_postgres_backup_restores_without_overwriting_source(isolated_database_u
             restored = db.execution_options(schema_translate_map={None:schema})
             assert restored.scalar(select(PaperRecord.title).where(PaperRecord.id == 80)) == '完整备份样本'
             assert restored.scalar(select(lab.LoginSession.digest)) is None
+            assert list(restored.scalars(select(lab.Invitation.id))) == ['used-invite']
             new_paper = restored.execute(PaperRecord.__table__.insert().values(title='恢复后新增')
                                          .returning(PaperRecord.id)).scalar_one()
             assert new_paper > 80
@@ -1017,6 +1191,7 @@ def test_postgres_backup_restores_without_overwriting_source(isolated_database_u
         with lab.transaction() as db:
             assert db.get(PaperRecord, 80).title == '完整备份样本'
             assert db.get(PaperRecord, new_paper) is None
+            assert db.get(lab.Invitation, 'open-invite') is not None
         assert (state / 'restored-pdfs/31.pdf').read_bytes() == PDF
         monkeypatch.setenv('RESEARCHPILOT_LAB_STATE_DIR', str(state))
         from sqlalchemy.engine import make_url

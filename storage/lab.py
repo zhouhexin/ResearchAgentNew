@@ -34,6 +34,16 @@ class LoginSession(Base):
     expires_at: Mapped[float] = mapped_column(nullable=False)
 
 
+class Invitation(Base):
+    __tablename__ = 'lab_invitations'
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    digest: Mapped[str] = mapped_column(String(64), unique=True)
+    created_by: Mapped[str] = mapped_column(ForeignKey(Member.id))
+    created_at: Mapped[float]
+    expires_at: Mapped[float]
+    redeemed_by: Mapped[str | None] = mapped_column(ForeignKey(Member.id))
+
+
 class LoginLimit(Base):
     __tablename__ = 'lab_login_limits'
     key: Mapped[str] = mapped_column(String(64), primary_key=True)
@@ -227,7 +237,7 @@ class ResearchSopRevision(Base):
 
 
 MEMORY_TABLE_PAIRS = ((MemoryEntry, MemoryRevision), (PublicMemoryEntry, PublicMemoryRevision))
-TABLES = [record.__table__ for record in (Member, LoginSession, LoginLimit, Dispatch,
+TABLES = [record.__table__ for record in (Member, LoginSession, Invitation, LoginLimit, Dispatch,
                                          Intake, MemberLimit, MemoryConsent, ModelCall, AuditEvent, SharedAnalysis, SharedReview,
                                          EvaluationContribution, EvaluationPartition, AnswerRelease, AnswerObservation,
                                          ResearchSop, ResearchSopRevision,
@@ -254,9 +264,14 @@ def enabled():
 def origin():
     value = os.environ['RESEARCHPILOT_LAB_ORIGIN'].strip().rstrip('/')
     url = urlsplit(value)
-    if (not url.hostname or url.username or url.password or url.path or url.query or url.fragment
-            or (url.scheme != 'https' and not (url.scheme == 'http' and url.hostname in {'localhost', '127.0.0.1', '::1'}))):
-        raise ValueError('实验室访问地址须为 HTTPS，同机开发可使用回环 HTTP。')
+    if (url.scheme not in {'http', 'https'} or not url.hostname or url.username is not None
+            or url.password is not None or url.path or url.query or url.fragment):
+        raise ValueError('实验室访问地址须为 HTTP 或 HTTPS 来源，不能包含凭据、路径、查询或片段。')
+    if url.scheme == 'http' and url.hostname not in {'localhost', '127.0.0.1', '::1'}:
+        allow_http = os.getenv('RESEARCHPILOT_LAB_ALLOW_INSECURE_HTTP', 'false').strip().lower()
+        if allow_http != 'true':
+            raise ValueError('实验室访问地址默认要求 HTTPS。使用公网 HTTP 需要设置 '
+                             'RESEARCHPILOT_LAB_ALLOW_INSECURE_HTTP=true。')
     host = f'[{url.hostname}]' if ':' in url.hostname else url.hostname
     default_port = 443 if url.scheme == 'https' else 80
     port = f':{url.port}' if url.port is not None and url.port != default_port else ''

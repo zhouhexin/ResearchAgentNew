@@ -19,6 +19,8 @@ import AnalysisCard from '../src/components/AnalysisCard.vue'
 import TaskProgress from '../src/components/TaskProgress.vue'
 import ModelCheckPanel from '../src/components/ModelCheckPanel.vue'
 import ReviewReportBody from '../src/components/ReviewReportBody.vue'
+import LabLogin from '../src/components/LabLogin.vue'
+import {session} from '../src/api/session.ts'
 const failedModelCheck={id:'diagnostic-test',type:'model_diagnostic',status:'failed',progress:10,stage:'模型检测失败',model_name:'test-model',http_backend:'sdk',result_id:null,created_at:new Date().toISOString(),updated_at:new Date().toISOString(),error:{code:'MODEL_CONNECTION_ERROR',message:'连接被重置',diagnostic:{phase:'connect',host:'model.example.org',network:{backend:'sdk',stage:'connection.start_tls.failed'},causes:['ConnectError','ConnectionResetError']}}}
 const failedPdfDownload={...failedModelCheck,id:'pdf-diagnostic-test',type:'document_parse',model_name:undefined,http_backend:undefined,download_progress:{candidate_found:true,response_received:true,pdf_header_verified:true,http_status:200,host:'files.example.org',provider:'arXiv',received_bytes:1024,total_bytes:4096,elapsed_seconds:150,average_bytes_per_second:6.8},error:{code:'PDF_DOWNLOAD_TIMEOUT',message:'总时限到期',diagnostic:{host:'files.example.org',phase:'download',received_bytes:1024,total_bytes:4096,elapsed_seconds:150,total_timeout:120,read_timeout:60}}}
 const detailedDraft={title:'详细综述',background:[],common_methods:[],comparisons:[{heading:'结合实验条件理解结果',claim:'主题句说明比较方向。',evidence_refs:['P2:E21','P3:E46'],paragraphs:[{text:'这里解释输入、方法步骤以及结果的适用条件，帮助读者理解指标背后的含义。',evidence_refs:['P2:E21']}]}],limitations:[],synthesis:[{claim:'围绕研究问题给出有条件的综合判断。',evidence_refs:['P2:E21','P3:E46']}],tentative_directions:[]}
@@ -54,4 +56,26 @@ try {
   process.exitCode=1
 }finally{
   localStorage.removeItem('rp-data-mode')
+}
+
+try {
+  const router = createRouter({history:createMemoryHistory(), routes:[
+    {path:'/settings', component:Settings}, {path:'/:pathMatch(.*)*', component:{render:()=>null}},
+  ]})
+  await router.push('/settings')
+  const render = component => renderToString(createSSRApp(component).use(createPinia()).use(router).use(ElementPlus)
+    .provide(ID_INJECTION_KEY, {prefix:100,current:0}).provide(ZINDEX_INJECTION_KEY, {current:0}))
+  session.enabled = true
+  if (!(await render(LabLogin)).includes('使用邀请码注册')) throw Error('Missing registration entry')
+  session.user = {id:'test', username:'test-member', role:'member'}
+  if ((await render(Settings)).includes('生成邀请码')) throw Error('Invite editor visible to ordinary member')
+  session.user = {...session.user, role:'admin'}
+  if (!(await render(Settings)).includes('生成邀请码')) throw Error('Invite editor missing for administrator')
+  console.log('PASS LabInvitations')
+} catch (error) {
+  console.error('FAIL LabInvitations', error.message)
+  process.exitCode = 1
+} finally {
+  session.enabled = false
+  session.user = null
 }

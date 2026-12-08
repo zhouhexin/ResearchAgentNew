@@ -68,8 +68,10 @@ const replies = []
 const memoryChoices = []
 const source = {evidence_id:'P2:E5',paper_id:2,paper_title:'A Method',page_number:4,document_id:8,start_char:10,end_char:26,text:'The full source.'}
 let sopSelection
+let submittedRequestId
 api.startDialogue = async (message, requestId, useMemory, useLabMemory, sop) => {
   assert.ok(requestId)
+  submittedRequestId = requestId
   memoryChoices.push([useMemory,useLabMemory])
   sopSelection = sop
   snapshots = {id:'dialogue-one',status:'waiting',stage:'等待你的回复',messages:[
@@ -107,6 +109,11 @@ async function mount(location) {
   return {root,router,close:()=>app.unmount()}
 }
 
+const browserCrypto = Object.getOwnPropertyDescriptor(globalThis, 'crypto')
+Object.defineProperty(globalThis, 'crypto', {
+  configurable: true,
+  value: {getRandomValues: globalThis.crypto.getRandomValues.bind(globalThis.crypto)},
+})
 let view = await mount('/agent')
 assert.ok(find(view.root,'textarea'))
 assert.doesNotMatch(text(view.root),/手动计划工具/)
@@ -118,7 +125,9 @@ find(view.root,'form').props.onSubmit({preventDefault(){}})
 await flush()
 assert.equal(view.router.currentRoute.value.query.runId,'dialogue-one')
 assert.match(text(view.root),/是否同意补搜/)
+assert.match(submittedRequestId, /^[0-9a-f]{32}$/)
 view.close()
+Object.defineProperty(globalThis, 'crypto', browserCrypto)
 
 view = await mount('/agent?runId=dialogue-one')
 find(view.root,'button','用已有材料交付').props.onClick()
