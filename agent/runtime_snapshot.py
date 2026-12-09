@@ -27,6 +27,10 @@ class RuntimeCodeChanged(RuntimeUnavailable):
     reason = 'code_changed'
 
 
+class RuntimeGitUnavailable(RuntimeUnavailable):
+    code = 'RUNTIME_GIT_UNAVAILABLE'
+
+
 def canonical(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
 
@@ -232,7 +236,18 @@ def runtime_source(name):
 def code_manifest(root=ROOT):
     """冻结后端运行文件；Git 提交与工作树状态仍用于追溯。"""
     def git(*args):
-        return subprocess.check_output(['git','-C',str(root),*args],stderr=subprocess.DEVNULL)
+        unreadable = '服务进程无法读取项目的 Git 版本。请使用服务运行账号执行 git rev-parse --verify HEAD，再检查仓库和权限。'
+        try:
+            return subprocess.check_output(['git','-C',str(root),*args], stderr=subprocess.PIPE,
+                                           env={**os.environ, 'LC_ALL':'C'})
+        except FileNotFoundError:
+            raise RuntimeGitUnavailable('服务进程找不到 Git，请检查服务器的 Git 安装和服务 PATH。') from None
+        except subprocess.CalledProcessError as exc:
+            if b'detected dubious ownership' in (exc.stderr or b''):
+                raise RuntimeGitUnavailable('Git 拒绝访问部署仓库，因为仓库所有者与服务进程身份不匹配。请核对部署目录归属和服务的 Git 信任配置。') from None
+            raise RuntimeGitUnavailable(unreadable) from None
+        except OSError:
+            raise RuntimeGitUnavailable(unreadable) from None
     head = git('rev-parse','HEAD').decode().strip()
     files = git('ls-files','--cached','--others','--exclude-standard','-z').decode().split('\0')
     hashes = {}

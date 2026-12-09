@@ -194,6 +194,12 @@ ETH Research Collection 的 `/entities/publication/{uuid}` 页面如果没有直
 
 ## arXiv 检索替换 OpenAlex
 
+在「文献检索」分别选择 arXiv 和顶刊顶会，输入「找 2023 年以来用视觉 Transformer 做单目深度估计的论文」。确认系统显示实际使用的英文检索词和起始年份，再修改检索词并重搜。手动填写年份后重试，确认使用手选范围。模型不可用时，可以在同一页手动填写英文检索词。
+
+分别用「2023 年前」和「2023 年后」检索，确认截止年份为 2022、起始年份为 2024。在 arXiv 检索页刷新后修改描述中的年份，确认自动推断的年份随描述更新，手选年份按原设定保留。同一成员用相同来源、描述和配置重试时，已成功的检索词任务应复用，失败任务可重新提交。
+
+受控前端交互检查在 `web/` 执行 `node scripts/search-query-check.mjs`。英文检索词生成与实验室调用额度由 `test/test_manual_search_query.py` 和 `test/test_lab_workspace.py` 覆盖。
+
 重启后端并刷新前端，在“真实 API”模式进入“文献检索”：
 
 1. 页面只显示 arXiv 数据来源。输入 monocular depth 或 Attention Is All You Need 检索。

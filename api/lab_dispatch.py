@@ -51,6 +51,7 @@ HANDLERS = {
     'api.review_drafts:resume_worker': 0,
     'api.reviews:run_question_suggestions': 0,
     'api.reviews:run_review': 0,
+    'api.search_queries:worker': 0,
     'api.supplement_search:worker': 0,
     UPLOAD_HANDLER: 0,
 }

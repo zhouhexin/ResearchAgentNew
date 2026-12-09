@@ -49,7 +49,8 @@ def connection():
             db.close()
 
 
-def create_task(paper_id=None, *, task_type='document_parse', stage='PDF 已上传，等待解析', deduplicate=False, dedup_key=None, dedup_finished=False, metadata=None):
+def create_task(paper_id=None, *, task_type='document_parse', stage='PDF 已上传，等待解析',
+                deduplicate=False, dedup_key=None, dedup_finished=False, dedup_succeeded=False, metadata=None):
     task = {
         'id': uuid4().hex, 'type': task_type, 'paper_id': paper_id,
         'status': 'queued', 'progress': 0, 'stage': stage,
@@ -61,10 +62,15 @@ def create_task(paper_id=None, *, task_type='document_parse', stage='PDF 已上�
         task['dedup_key'] = dedup_key
     with connection() as db:
         if deduplicate:
+            reusable_statuses = {'queued', 'running'}
+            if dedup_succeeded:
+                reusable_statuses.add('succeeded')
             db.execute('BEGIN IMMEDIATE')
             for row in db.execute('SELECT payload FROM tasks'):
                 existing = json.loads(row[0])
-                if existing.get('paper_id') == paper_id and existing['type'] == task_type and (dedup_finished or existing['status'] in {'queued', 'running'}) and (dedup_key is None or existing.get('dedup_key') == dedup_key):
+                if (existing.get('paper_id') == paper_id and existing['type'] == task_type
+                        and (dedup_finished or existing['status'] in reusable_statuses)
+                        and (dedup_key is None or existing.get('dedup_key') == dedup_key)):
                     return dict(existing, _reused=True)
         from api.provenance import decorate
         task = decorate(task)

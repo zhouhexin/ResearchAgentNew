@@ -302,6 +302,25 @@ curl -fsS http://127.0.0.1:8001/api/v1/auth/me
 
 预期两个服务均显示 `active`，最后一个命令返回包含 `"enabled":true` 的 JSON。若刚启动时 API 尚未就绪，等数秒再执行 `curl`。
 
+提交科研对话时，API 还需要读取当前 Git 版本。如果出现 `RUNTIME_GIT_UNAVAILABLE` 或日志中的 `git rev-parse HEAD` 退出码 128，检查服务账号、工作目录和仓库归属。
+
+```bash
+RP_API_USER="$(systemctl show researchpilot-api -p User --value)"
+systemctl show researchpilot-api researchpilot-worker -p User -p WorkingDirectory
+stat -c '%U:%G %a %n' /opt/researchpilot /opt/researchpilot/.git
+sudo -u "${RP_API_USER:-root}" -H git -C /opt/researchpilot rev-parse --verify HEAD
+```
+
+若 Git 提示 `dubious ownership`，优先使用与服务账号归属一致的部署工作副本。若工作副本由受信任的部署账号维护，且项目目录和 `.git` 仅允许受信任的账号写入，可以用系统级 Git 配置明确指定这个目录，供 API 和 Worker 共用。交互命令中的 `-H` 使用服务账号的登录目录，systemd 的环境可能与之不同。
+
+```bash
+sudo git config --system --get-all safe.directory | grep -Fxq /opt/researchpilot ||
+  sudo git config --system --add safe.directory /opt/researchpilot
+sudo -u "${RP_API_USER:-root}" -H git -C /opt/researchpilot rev-parse --verify HEAD
+```
+
+用浏览器提交一条新的科研对话，检查 API 是否成功入队以及 Worker 是否开始执行。若 Git 提示 `not a git repository`，核对部署是否包含可读取的 `.git` 和已有提交。
+
 ## 7. 配置 Nginx 和访问方式
 
 Nginx 提供服务器上构建的页面，`/api/` 请求原样转发到回环地址的 API。`.env` 中的 `RESEARCHPILOT_LAB_ORIGIN` 填写浏览器实际使用的来源。

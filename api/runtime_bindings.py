@@ -8,9 +8,9 @@ import os
 from fastapi import HTTPException
 from sqlalchemy.exc import SQLAlchemyError
 
-from agent import dialogue_protocol, personal_memory
+from agent import dialogue_protocol, personal_memory, search_query
 from agent.agent_version import AgentVersion
-from agent.runtime_snapshot import RuntimeSnapshot, RuntimeUnavailable, canonical, capture_runtime, resolve_runtime
+from agent.runtime_snapshot import RuntimeGitUnavailable, RuntimeSnapshot, RuntimeUnavailable, canonical, capture_runtime, resolve_runtime
 from api.analysis_runtime import RuntimeStorageUnavailable
 from storage.database import make_db
 from storage.runtime_versions import load_immutable, save_immutable
@@ -24,6 +24,7 @@ OPERATIONS.update({name:'review' if name in {'dialogue_verify', 'dialogue_compar
                    for name in dialogue_protocol.CONTRACTS})
 OPERATIONS[personal_memory.OPERATION] = 'research'
 OPERATIONS[personal_memory.COMPARE_OPERATION] = 'research'
+OPERATIONS[search_query.OPERATION] = 'research'
 
 def enabled():
     from storage import lab
@@ -40,6 +41,9 @@ def contracts(operation, answer_strategy=None, answer_skills=None):
         return {operation: {'prompt':personal_memory.PROMPT, 'schema':personal_memory.MemorySelections.model_json_schema()}}
     if operation == personal_memory.COMPARE_OPERATION:
         return {operation: {'prompt':personal_memory.COMPARE_PROMPT, 'schema':personal_memory.MemoryMatches.model_json_schema()}}
+    if operation == search_query.OPERATION:
+        return {operation: {'prompt': search_query.PROMPT, 'schema': search_query.SearchTerms.model_json_schema(),
+                            'message_builders': inspect.getsource(search_query)}}
     from agent import paper_analyzer, research_planner, research_search, claim_reference_verifier, question_coverage
     from review import questions, synthesis
     from review import report_review
@@ -88,6 +92,8 @@ def capture_bundle(operations=None, *, answer_release=None, answer_skills=None):
     settings = {operation: dict(common) for operation in OPERATIONS}
     settings[personal_memory.OPERATION].update(timeout=min(common['timeout'], 15), retries=0, output_tokens=1800)
     settings[personal_memory.COMPARE_OPERATION].update(timeout=min(common['timeout'], 15), retries=0, output_tokens=1200)
+    settings[search_query.OPERATION].update(timeout=min(common['timeout'], search_query.MAX_SECONDS), retries=0,
+                                           output_tokens=search_query.OUTPUT_TOKENS)
     settings['planning']['output_tokens'] = _positive('RESEARCH_PLAN_MAX_OUTPUT_TOKENS', 6000)
     settings['search']['output_tokens'] = 6000
     settings['claim_review'].update(output_tokens=_positive('CLAIM_REVIEW_MAX_OUTPUT_TOKENS', 2000),
@@ -230,7 +236,7 @@ def metadata(bundle, operation):
 
 
 def unavailable(exc):
-    return HTTPException(503 if isinstance(exc, RuntimeStorageUnavailable) else 409,
+    return HTTPException(503 if isinstance(exc, (RuntimeStorageUnavailable, RuntimeGitUnavailable)) else 409,
                          detail={'code': exc.code, 'message': str(exc), 'retryable': False})
 
 

@@ -20,6 +20,7 @@ import TaskProgress from '../src/components/TaskProgress.vue'
 import ModelCheckPanel from '../src/components/ModelCheckPanel.vue'
 import ReviewReportBody from '../src/components/ReviewReportBody.vue'
 import LabLogin from '../src/components/LabLogin.vue'
+import AppLayout from '../src/layouts/AppLayout.vue'
 import {session} from '../src/api/session.ts'
 const failedModelCheck={id:'diagnostic-test',type:'model_diagnostic',status:'failed',progress:10,stage:'模型检测失败',model_name:'test-model',http_backend:'sdk',result_id:null,created_at:new Date().toISOString(),updated_at:new Date().toISOString(),error:{code:'MODEL_CONNECTION_ERROR',message:'连接被重置',diagnostic:{phase:'connect',host:'model.example.org',network:{backend:'sdk',stage:'connection.start_tls.failed'},causes:['ConnectError','ConnectionResetError']}}}
 const failedPdfDownload={...failedModelCheck,id:'pdf-diagnostic-test',type:'document_parse',model_name:undefined,http_backend:undefined,download_progress:{candidate_found:true,response_received:true,pdf_header_verified:true,http_status:200,host:'files.example.org',provider:'arXiv',received_bytes:1024,total_bytes:4096,elapsed_seconds:150,average_bytes_per_second:6.8},error:{code:'PDF_DOWNLOAD_TIMEOUT',message:'总时限到期',diagnostic:{host:'files.example.org',phase:'download',received_bytes:1024,total_bytes:4096,elapsed_seconds:150,total_timeout:120,read_timeout:60}}}
@@ -69,9 +70,17 @@ try {
   if (!(await render(LabLogin)).includes('使用邀请码注册')) throw Error('Missing registration entry')
   session.user = {id:'test', username:'test-member', role:'member'}
   if ((await render(Settings)).includes('生成邀请码')) throw Error('Invite editor visible to ordinary member')
+  const memberLayout = await render(AppLayout)
+  if (!/<header[^>]*>.*test-member.*退出登录.*<\/header>/s.test(memberLayout)) {
+    throw Error('Missing account and logout in the header')
+  }
   session.user = {...session.user, role:'admin'}
   if (!(await render(Settings)).includes('生成邀请码')) throw Error('Invite editor missing for administrator')
   console.log('PASS LabInvitations')
+  session.enabled = false
+  session.user = null
+  if ((await render(AppLayout)).includes('退出登录')) throw Error('Logout appears in personal mode')
+  console.log('PASS LabAccountMenu')
 } catch (error) {
   console.error('FAIL LabInvitations', error.message)
   process.exitCode = 1

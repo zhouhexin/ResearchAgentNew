@@ -108,6 +108,7 @@ export const api={
  latestModelCheck:(p:{mode:ModelCheckMode;http_backend?:HttpBackend})=>request<TaskInfo|null>('GET','/system/model-check',undefined,p),
  startModelCheck:(body:{mode:ModelCheckMode;http_backend?:HttpBackend;timeout?:number})=>request<{task_id:string;reused?:boolean}>('POST','/system/model-check',body),
  search:(p:Record<string,unknown>)=>request<PageResult<SearchPaper>>('GET','/papers/search',undefined,p),
+ startSearchQuery:(description:string, source:'arxiv'|'venues')=>request<{task_id:string}>('POST','/search-query',{description,source}),
  venues:()=>request<{items:VenueSummary[]}>('GET','/venues'),
  venueSearch:(p:Record<string,unknown>)=>request<PageResult<SearchPaper>&{notice:string}>('GET','/venues/papers',undefined,p),
  cvprSearch:(p:Record<string,unknown>)=>request<PageResult<SearchPaper>&{notice:string}>('GET','/venues/cvpr/papers',undefined,p),

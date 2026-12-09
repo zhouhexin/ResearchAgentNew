@@ -29,6 +29,7 @@ from api.tasks import router as tasks_router, recover_interrupted_tasks
 from api.model_checks import router as model_checks_router
 from api.research_plans import router as research_plans_router
 from api.research_search import router as research_search_router
+from api.search_queries import router as search_query_router
 from api.research_execution import router as research_execution_router
 from api.plan_reports import router as plan_reports_router
 from api.venues import router as venues_router
@@ -77,7 +78,7 @@ async def model_preference(request, call_next):
     diagnostic = path in {'/api/v1/system/health', '/api/v1/system/model-check'}
     runs_model = request.method == 'POST' and any(
         path == prefix or path.startswith(prefix + '/') for prefix in
-        ('/api/v1/agent', '/api/v1/analyses', '/api/v1/reviews', '/api/v1/translations/abstract'))
+        ('/api/v1/agent', '/api/v1/analyses', '/api/v1/reviews', '/api/v1/translations/abstract', '/api/v1/search-query'))
     config = None
     if diagnostic or runs_model:
         try:
@@ -112,6 +113,7 @@ app.include_router(tasks_router)
 app.include_router(model_checks_router)
 app.include_router(research_plans_router)
 app.include_router(research_search_router)
+app.include_router(search_query_router)
 app.include_router(research_execution_router)
 app.include_router(plan_reports_router)
 app.include_router(venues_router)

@@ -46,6 +46,8 @@ python manage_lab.py worker
 
 邀请码自签发起 24 小时内有效，每个邀请码可开通一个普通成员账号。数据库只保存邀请码的哈希，签发和使用均有审计记录。恢复备份时，尚未使用的邀请码一并失效。
 
+登录后，右上角账号旁有「退出登录」。要切换账号，先退出，再在登录页输入另一账号。已提交的任务继续由 Worker 执行。
+
 已有部署升级后，在原实验室数据库和 schema 执行 `python manage_lab.py init` 补建 `lab_invitations`，重新构建发布前端并启动新版 API 和 Worker。首个管理员仍可通过 `create-member` 和 `set-member-role` 创建。
 
 ## 执行和恢复

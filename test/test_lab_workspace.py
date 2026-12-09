@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 
 from agent.runtime_snapshot import RuntimeUnavailable
 from api import (analyses, coverage, dialogue_runs, documents, lab_auth, lab_dispatch, lab_evaluation, lab_library, lab_memory, lab_sops,
-                 papers, plan_reports, research_execution, research_plans, review_drafts, reviews, tasks)
+                 papers, plan_reports, research_execution, research_plans, review_drafts, reviews, search_queries, tasks)
 from api.analysis_results import initialize
 from storage import lab
 from storage.db_models import PaperDocumentRecord, PaperRecord
@@ -41,7 +41,7 @@ def lab_http(workspace, monkeypatch, tmp_path):
     app = FastAPI()
     app.middleware('http')(lab_auth.boundary)
     for module in (lab_auth, lab_memory, lab_evaluation, lab_sops, tasks, papers, documents, analyses, dialogue_runs, research_plans,
-                   research_execution, plan_reports, coverage, reviews, review_drafts):
+                   research_execution, plan_reports, coverage, reviews, review_drafts, search_queries):
         app.include_router(module.router)
     state['extra_schemas'] = {
         'Intent':lambda body:{'deliverable':'answer','terms':['robot vision'],'clarification':None},
@@ -115,6 +115,99 @@ def test_encoded_pdf_preview_requires_a_lab_session(lab_http):
     login(a, 'alpha')
     response = a.get(url, headers={'Range': 'bytes=0-4'})
     assert response.status_code == 206 and response.content == b'%PDF-'
+
+
+def test_agent_reports_unreadable_git_version_before_creating_tasks(lab_http, tmp_path, monkeypatch):
+    from agent.runtime_snapshot import code_manifest
+
+    a, _, login, _, state, _ = lab_http
+    monkeypatch.setattr('agent.agent_version.code_manifest', lambda root: code_manifest(tmp_path))
+    response = a.post('/api/v1/agent/runs', headers=login(a, 'alpha'), json={'message': GOAL})
+    assert response.status_code == 503
+    detail = response.json()['detail']
+    assert detail['code'] == 'RUNTIME_GIT_UNAVAILABLE'
+    assert 'git rev-parse --verify HEAD' in detail['message']
+    assert str(tmp_path) not in response.text and not state['requests']
+    assert a.get('/api/v1/tasks').json()['total'] == 0
+
+
+def test_agent_reports_git_ownership_error_without_raw_stderr(lab_http, monkeypatch):
+    import subprocess
+
+    a, _, login, _, state, _ = lab_http
+
+    def unreadable(command, **_):
+        raise subprocess.CalledProcessError(128, command, stderr=b'fatal: detected dubious ownership in repository at /private/deploy')
+
+    monkeypatch.setattr('agent.runtime_snapshot.subprocess.check_output', unreadable)
+    response = a.post('/api/v1/agent/runs', headers=login(a, 'alpha'), json={'message': GOAL})
+    assert response.status_code == 503
+    assert response.json()['detail']['code'] == 'RUNTIME_GIT_UNAVAILABLE'
+    assert '仓库所有者' in response.json()['detail']['message']
+    assert '/private/deploy' not in response.text and not state['requests']
+    assert a.get('/api/v1/tasks').json()['total'] == 0
+
+
+def test_manual_chinese_search_query_pins_model_and_charges_one_call(lab_http, monkeypatch):
+    a, b, login, _, state, _ = lab_http
+    from storage import lab_operations
+
+    alpha, _ = login(a, 'alpha'), login(b, 'bravo')
+    lab_operations.set_limit('alpha', 1)
+    state['extra_schemas']['SearchTerms'] = lambda body: {'terms': ['monocular depth estimation', 'vision transformer']}
+    description = '找 2023 年以来用视觉 Transformer 做单目深度估计的论文'
+    url = '/api/v1/search-query'
+    started = a.post(url, headers=alpha, json={'description': description, 'source': 'arxiv'})
+    assert started.status_code == 202, started.text
+    task_url = '/api/v1/tasks/' + started.json()['task_id']
+    assert b.get(task_url).status_code == 404
+    assert not state['requests'] and not state['fetches']
+    defaults_b(monkeypatch)
+    assert lab_dispatch.run_once()
+    task = a.get(task_url).json()
+    assert task['status'] == 'succeeded', task
+    assert task['search_query_result'] == {
+        'query': '"monocular depth estimation" "vision transformer"', 'start_year': 2023, 'end_year': None,
+    }
+    assert set(task['runtime_bindings']) == {'manual_query'}
+    request, schema, payload = state['requests'][0]
+    assert schema == 'SearchTerms' and payload == {'description': description, 'source': 'arXiv'}
+    assert json.loads(request.content)['model'] == 'model-A' and request.url.host == 'a.example'
+
+    next_task = a.post(url, headers=alpha, json={'description': description, 'source': 'arxiv'}).json()['task_id']
+    assert next_task != started.json()['task_id'] and lab_dispatch.run_once()
+    assert a.get('/api/v1/tasks/' + next_task).json()['error']['code'] == 'LAB_DAILY_CALL_LIMIT'
+    assert len(state['requests']) == 1 and not state['fetches']
+
+
+def test_manual_query_reuses_success_and_allows_failed_retry(lab_http):
+    a, b, login, _, state, _ = lab_http
+    from storage import lab_operations
+
+    alpha, _ = login(a, 'alpha'), login(b, 'bravo')
+    lab_operations.set_limit('alpha', 2)
+    state['extra_schemas']['SearchTerms'] = lambda body: {'terms': ['无效检索词']}
+    body = {'description': '找 2023 年后的单目深度论文', 'source': 'arxiv'}
+
+    def submit():
+        response = a.post('/api/v1/search-query', headers=alpha, json=body)
+        assert response.status_code == 202, response.text
+        return response.json()['task_id']
+
+    failed = submit()
+    assert lab_dispatch.run_once()
+    assert a.get(f'/api/v1/tasks/{failed}').json()['status'] == 'failed'
+
+    state['extra_schemas']['SearchTerms'] = lambda body: {'terms': ['monocular depth estimation']}
+    successful = submit()
+    assert successful != failed and submit() == successful
+    assert lab_dispatch.run_once()
+    task_url = f'/api/v1/tasks/{successful}'
+    task = a.get(task_url).json()
+    assert task['status'] == 'succeeded' and task['search_query_result']['start_year'] == 2024
+    assert submit() == successful
+    assert b.get(task_url).status_code == 404
+    assert not lab_dispatch.run_once() and len(state['requests']) == 2
 
 
 def test_admin_invitation_registers_one_member_and_preserves_audit(lab_http):
@@ -700,6 +793,9 @@ def test_logout_revoke_and_expired_dispatch(lab_http):
 
     assert a.post('/api/v1/auth/logout',headers=headers).status_code == 200
     assert a.get('/api/v1/tasks').status_code == 401
+    login(a, 'bravo')
+    assert a.get('/api/v1/auth/me').json()['user']['username'] == 'bravo'
+    assert a.get('/api/v1/tasks/' + queued).status_code == 404
     lab_auth.update_member('bravo',active=False)
     assert b.get('/api/v1/papers/1').status_code == 401
 
