@@ -55,7 +55,7 @@ class BudgetedModel:
                 ACTIVE.reset(token)
             self.budget.remaining()
         except Exception as exc:
-            self.budget.finish(index, 'failed', getattr(exc, 'code', type(exc).__name__))
+            self.budget.finish(index, 'failed', getattr(exc, 'code', None) or type(exc).__name__)
             raise
         self.budget.finish(index, 'completed')
         return result

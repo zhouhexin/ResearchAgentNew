@@ -267,7 +267,13 @@ PY
 
 两项服务使用同一个系统账号、工作目录和 `.env`。API 监听本机 `8001`，Worker 从实验室队列执行任务。
 
+在 `/opt/researchpilot` 用部署账号执行下列步骤。脚本会核对仓库归属，并将这个目录登记到系统 Git 配置。设置在服务器重启后仍有效，所有具备文件读取权限的系统账号共用，实验室成员也无需单独配置。首次写入可能需要 `sudo` 授权，重复运行时会沿用已有设置。
+
 ```bash
+(
+set -e
+bash scripts/configure_deployment_git.sh
+
 for RP_COMPONENT in api worker; do
   case "$RP_COMPONENT" in
     api) RP_EXEC='/opt/researchpilot/.venv/bin/python -m uvicorn api.main:app --host 127.0.0.1 --port 8001' ;;
@@ -298,6 +304,7 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now researchpilot-api researchpilot-worker
 sudo systemctl is-active researchpilot-api researchpilot-worker
 curl -fsS http://127.0.0.1:8001/api/v1/auth/me
+)
 ```
 
 预期两个服务均显示 `active`，最后一个命令返回包含 `"enabled":true` 的 JSON。若刚启动时 API 尚未就绪，等数秒再执行 `curl`。
@@ -311,12 +318,11 @@ stat -c '%U:%G %a %n' /opt/researchpilot /opt/researchpilot/.git
 sudo -u "${RP_API_USER:-root}" -H git -C /opt/researchpilot rev-parse --verify HEAD
 ```
 
-若 Git 提示 `dubious ownership`，优先使用与服务账号归属一致的部署工作副本。若工作副本由受信任的部署账号维护，且项目目录和 `.git` 仅允许受信任的账号写入，可以用系统级 Git 配置明确指定这个目录，供 API 和 Worker 共用。交互命令中的 `-H` 使用服务账号的登录目录，systemd 的环境可能与之不同。
+旧部署如果尚未设置系统 Git 信任，在部署账号下运行同一个脚本即可补齐。现有 API 和 Worker 的后续 Git 调用会读取系统配置，可以直接重试科研对话。
 
 ```bash
-sudo git config --system --get-all safe.directory | grep -Fxq /opt/researchpilot ||
-  sudo git config --system --add safe.directory /opt/researchpilot
-sudo -u "${RP_API_USER:-root}" -H git -C /opt/researchpilot rev-parse --verify HEAD
+cd /opt/researchpilot
+bash scripts/configure_deployment_git.sh
 ```
 
 用浏览器提交一条新的科研对话，检查 API 是否成功入队以及 Worker 是否开始执行。若 Git 提示 `not a git repository`，核对部署是否包含可读取的 `.git` 和已有提交。
@@ -530,6 +536,7 @@ env -u DATABASE_URL .venv/bin/python manage_lab.py status
 
   sudo systemctl stop researchpilot-api researchpilot-worker
   git merge --ff-only "$RP_TARGET"
+  bash scripts/configure_deployment_git.sh
   .venv/bin/python -m pip install -r requirements.txt
   env -u DATABASE_URL .venv/bin/python -m storage.init_db
   env -u DATABASE_URL .venv/bin/python -m storage.init_runtime_versions

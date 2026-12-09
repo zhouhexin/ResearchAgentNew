@@ -9,10 +9,14 @@ from uuid import uuid4
 
 from api.lab_dispatch import submit as dispatch_task
 from fastapi import APIRouter, BackgroundTasks, HTTPException
+from openai import (APIConnectionError, APIStatusError, APITimeoutError, ContentFilterFinishReasonError,
+                    LengthFinishReasonError)
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from agent import dialogue_protocol as protocol, personal_memory
+from agent.codex_model import CodexExecutionError
 from agent.dialogue_budget import ACTIVE, MEMORY_REFERENCES, RunBudget
+from agent.model_diagnostics import model_connection_diagnostic, model_timeout_diagnostic
 from agent.research_planner import ACTION_LABELS, ResearchPlan
 from agent.runtime_snapshot import RuntimeUnavailable, canonical
 from agent.sop_protocol import SopRun
@@ -20,7 +24,7 @@ from api import (coverage, dialogue_materials as materials, dialogue_memory, ful
                  rereads, research_execution, research_plans, research_search, runtime_bindings, tasks)
 from api import lab_sops
 from api.schemas import PaperBatchRequest, PaperToSave
-from evaluation.evolution_agent import parse_response
+from evaluation.evolution_agent import CallFailed, parse_response
 from storage import lab
 from storage.research_experiments import ExperimentStopped
 from tools.execution_config import scope as tool_scope
@@ -838,11 +842,28 @@ def worker(identifier):
             error = {'code':exc.code,'message':'本轮研究的时间或模型调用预算已用完。'}
         elif isinstance(exc,RuntimeUnavailable):
             error = {'code':exc.code,'message':str(exc)}
+        elif isinstance(exc, CodexExecutionError):
+            error = {'code':exc.code,'message':str(exc), 'diagnostic':exc.diagnostic}
+        elif isinstance(exc, APITimeoutError):
+            diagnostic = model_timeout_diagnostic(exc, None)
+            error = {'code':'MODEL_TIMEOUT','message':diagnostic['message'],'diagnostic':diagnostic}
+        elif isinstance(exc, APIConnectionError):
+            diagnostic = model_connection_diagnostic(exc)
+            error = {'code':'MODEL_CONNECTION_ERROR','message':diagnostic['message'],'diagnostic':diagnostic}
+        elif isinstance(exc, APIStatusError):
+            error = {'code':'MODEL_HTTP_ERROR',
+                     'message':f'模型服务返回 HTTP {exc.status_code}，请检查模型配置、权限、额度和服务状态。',
+                     'diagnostic':{'reason':'http','http_status':exc.status_code}}
+        elif isinstance(exc, (CallFailed, ContentFilterFinishReasonError, LengthFinishReasonError)):
+            error = {'code':'DIALOGUE_RESPONSE_INCOMPLETE','message':'模型输出被截断或拒绝，已保留执行记录。'}
+        elif isinstance(exc, ValidationError):
+            error = {'code':'DIALOGUE_STRUCTURE_INVALID','message':'当前步骤的数据未通过结构校验，已保留执行记录。'}
         elif isinstance(exc, HTTPException) and isinstance(exc.detail, (str, dict)):
             error = exc.detail if isinstance(exc.detail, dict) else {
                 'code':'DIALOGUE_STEP_FAILED', 'message':exc.detail}
         else:
-            error = {'code':'DIALOGUE_STEP_FAILED','message':'当前研究步骤未完成，已保留执行记录。'}
+            error = {'code':'DIALOGUE_STEP_FAILED','message':'当前研究步骤未完成，已保留执行记录。',
+                     'diagnostic':{'step':run.state.get('inflight'),'error_type':type(exc).__name__}}
         logger.warning('科研对话中止 task=%s step=%s error_type=%s code=%s', identifier,
                        run.state.get('inflight'), type(exc).__name__, error.get('code'))
         result = run.state.get('result')

@@ -72,6 +72,41 @@ def reply(client, run, action, **kwargs):
         json={'action': action, 'prompt_id': run['pending']['id'] if run['pending'] else None, **kwargs})
 
 
+@pytest.mark.parametrize(('failure', 'code'), [
+    ('http', 'MODEL_HTTP_ERROR'),
+    ('connection', 'MODEL_CONNECTION_ERROR'),
+    ('timeout', 'MODEL_TIMEOUT'),
+    ('structure', 'DIALOGUE_STRUCTURE_INVALID'),
+])
+def test_dialogue_preserves_model_failure_diagnosis(chat, failure, code):
+    client, state = chat
+    if failure == 'http':
+        state['fail_schema'] = 'Intent'
+    elif failure == 'structure':
+        state['extra_schemas']['Intent'] = lambda _: {'deliverable': 'unsupported format'}
+    else:
+        def network_error(schema):
+            assert schema == 'Intent'
+            request = state['requests'][-1][0]
+            http = import_module(type(request).__module__.split('.')[0])
+            error = http.ConnectError if failure == 'connection' else http.ReadTimeout
+            raise error('fixture raw model error', request=request)
+
+        state['hook'] = network_error
+
+    run = start(client, GOAL)
+    assert run['status'] == 'failed' and run['calls_used'] == 1
+    assert run['error']['code'] == code
+    if failure != 'structure':
+        call = client.get(f"/api/v1/tasks/{run['id']}").json()['model_requests'][-1]
+        assert call['status'] == 'failed' and call['error_code'].endswith('Error')
+    if failure == 'http':
+        assert run['error']['diagnostic']['http_status'] == 503
+    elif failure in {'connection', 'timeout'}:
+        assert run['error']['diagnostic']['phase'] == ('connect' if failure == 'connection' else 'read')
+    assert 'controlled failure' not in str(run['error']) and 'fixture raw model error' not in str(run['error'])
+
+
 def test_library_batches_candidate_lookups_and_preserves_fixed_versions(chat, workspace):
     client, _ = chat
     _, _, Session = workspace

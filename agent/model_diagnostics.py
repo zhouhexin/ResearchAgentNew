@@ -72,13 +72,17 @@ def model_timeout_diagnostic(exc, read_timeout):
         ('ConnectTimeout', 'connect'), ('ReadTimeout', 'read'),
         ('WriteTimeout', 'write'), ('PoolTimeout', 'pool'),
     ) if name in names), 'unknown')
-    diagnostic.update(reason='timeout', phase=phase, read_timeout=read_timeout)
+    diagnostic.update(reason='timeout', phase=phase)
+    setting = ''
+    if read_timeout is not None:
+        diagnostic['read_timeout'] = read_timeout
+        setting = f'（读取超时设置 {read_timeout:g} 秒）'
     descriptions = {
         'connect': '建立模型连接超时，请检查模型地址、网络和代理。',
-        'read': f'等待模型响应超时（读取超时设置 {read_timeout:g} 秒），请检查模型思考模式、输出长度或服务负载。',
+        'read': f'等待模型响应超时{setting}，请检查模型思考模式、输出长度或服务负载。',
         'write': '发送模型请求超时，请检查后端网络和代理。',
         'pool': '等待模型连接池超时，请检查并发请求数量。',
-        'unknown': f'模型请求超时（读取超时设置 {read_timeout:g} 秒），底层接口未提供具体超时阶段。',
+        'unknown': f'模型请求超时{setting}，底层接口未提供具体超时阶段。',
     }
     diagnostic['message'] = descriptions[phase]
     return diagnostic
